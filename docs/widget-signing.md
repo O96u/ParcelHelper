@@ -27,7 +27,7 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 
 主 App 和以 `.widget` 结尾的 Widget 扩展检查原构建组与 `group.<实际主 App Bundle ID>`，对所有合法可访问的候选组同步快照，避免两端组选择不一致。只使用系统返回的合法共享容器，不扫描其他应用、也不导入沙盒扩展 Token。两份签名必须允许同一个组；若两边没有任何共同组，仍应在签名时明确配置相同的组。App 内诊断只能证明主 App 可访问，实际 Widget 需真机确认。
 
-手动构建未指定组时使用示例组；可直接下载通用 IPA，若签名器不能提供上述共享组，仍需指定实际获授权的组。
+正式版使用工程默认组；手动构建可使用仓库配置或临时指定组，关闭 `use_repository_widget_group` 且留空 `widget_group` 则使用工程默认组。若签名器不能提供共同授权组，仍需配置实际获授权的组。
 
 ## 自己的 App Group：最简步骤
 
@@ -48,8 +48,8 @@ Xcode 工程中的 `PH_WIDGET_GROUP` 默认是示例值 `group.com.muxui.ParcelH
 
 GitHub Actions 构建未签名 IPA 时指定 Group ID：
 
-- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**，可选 `widget_group`（`group.xxx`）。产出为 Pre-release，仅供下载对应 IPA，不替换 Latest。
-- **正式版标签发版：** 维护者推送 `v1.2.x` 标签；可选用仓库变量 **`PH_WIDGET_GROUP`**（Settings → Actions → Variables）作为正式构建默认值。未配置时使用示例 `group.com.muxui.ParcelHelper` 并给出警告。
+- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**。优先采用显式 `widget_group`，其次在 `use_repository_widget_group` 勾选时采用仓库 Variables/Secrets 的 `PH_WIDGET_GROUP`，均无值时使用默认组。取消勾选且留空输入，可直接测试通用配置。产出为 Pre-release，不替换 Latest。
+- **正式版标签发版：** 维护者推送 `v1.2.x` 标签；始终使用 `group.com.muxui.ParcelHelper`，不读取仓库自定义 `PH_WIDGET_GROUP`。
 
 构建过程会检查**主 App 和 Widget 两份 Info.plist 的共享组值是否一致**。但构建是未签名的，此检查不代表设备安装时已有实际权限。
 
@@ -88,4 +88,4 @@ GitHub Actions 构建未签名 IPA 时指定 Group ID：
 如找不到「包裹助手」，优先排查 **Widget 扩展单独签名、Bundle ID、扩展的 provisioning profile**，而不是刷新间隔。
 ## 只保留最新构建
 
-仓库的 GitHub Actions 为同一分支设置了 `concurrency.cancel-in-progress: true`。当 `main` 新提交或再次运行 Workflow，旧的**排队中/执行中**任务会自动取消，只继续最新一次；不会删除历史任务记录或已经发布的 Release。手动用专用 App Group 构建时，请避免在它执行期间继续向 `main` 推送，否则也会被最新运行取消。
+源码验证工作流（PR Swift Build）对同一分支设置了 `concurrency.cancel-in-progress: true`，新的源码验证会取消旧任务。IPA 打包工作流独立调度，正式标签与手动预发布互不取消；排队中表示尚未获得 Runner，不代表编译失败。历史记录和已发布 Release 不会因此删除。

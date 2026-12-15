@@ -1,7 +1,7 @@
 name: Build ParcelHelper IPA
 
-# 正式版：推送 vMAJOR.MINOR.PATCH 标签 → Latest Release。
-# 预发布：Actions 手动运行，默认使用仓库变量 PH_WIDGET_GROUP，可临时覆盖 → Pre-release。
+# 正式版：推送 vMAJOR.MINOR.PATCH 标签 → Latest Release，固定工程默认 App Group。
+# 预发布：Actions 手动运行，可使用仓库 PH_WIDGET_GROUP 或单次覆盖，也可测试工程默认值。
 on:
   push:
     tags:
@@ -9,9 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       widget_group:
-        description: '可选：临时覆盖仓库变量 PH_WIDGET_GROUP（留空使用默认值）'
+        description: '可选：本次自定义 App Group，优先于仓库 PH_WIDGET_GROUP'
         required: false
         type: string
+      use_repository_widget_group:
+        description: '使用仓库 PH_WIDGET_GROUP（取消勾选且 widget_group 留空，则测试通用默认组）'
+        required: false
+        default: true
+        type: boolean
       base_ref:
         description: '要构建的分支或提交（默认 main）'
         required: false
@@ -133,7 +138,7 @@ jobs:
       - name: 解析 Widget App Group
         shell: bash
         env:
-          REPOSITORY_WIDGET_GROUP: ${{ vars.PH_WIDGET_GROUP || secrets.PH_WIDGET_GROUP }}
+          REPOSITORY_WIDGET_GROUP: ${{ github.event_name == 'workflow_dispatch' && inputs.use_repository_widget_group && (vars.PH_WIDGET_GROUP || secrets.PH_WIDGET_GROUP) || '' }}
           MANUAL_WIDGET_GROUP: ${{ inputs.widget_group }}
           IS_PRERELEASE: ${{ env.IS_PRERELEASE }}
         run: |
@@ -141,13 +146,12 @@ jobs:
           if [[ "$IS_PRERELEASE" == "true" && -n "${MANUAL_WIDGET_GROUP:-}" ]]; then
             group="$MANUAL_WIDGET_GROUP"
             echo '- **App Group 来源**: 本次手动覆盖' >> "$GITHUB_STEP_SUMMARY"
-          elif [[ -n "${REPOSITORY_WIDGET_GROUP:-}" ]]; then
+          elif [[ "$IS_PRERELEASE" == "true" && -n "${REPOSITORY_WIDGET_GROUP:-}" ]]; then
             group="$REPOSITORY_WIDGET_GROUP"
-            echo '- **App Group 来源**: 仓库变量或 Secret PH_WIDGET_GROUP' >> "$GITHUB_STEP_SUMMARY"
+            echo '- **App Group 来源**: 手动构建使用仓库变量或 Secret PH_WIDGET_GROUP' >> "$GITHUB_STEP_SUMMARY"
           else
             group="group.com.muxui.ParcelHelper"
-            echo "::warning::使用示例 App Group；第三方证书的描述文件未包含该组时，小组件无法跨进程共享数据。"
-            echo '- **注意**: 当前为示例 App Group；可在仓库变量 `PH_WIDGET_GROUP` 中配置默认值。' >> "$GITHUB_STEP_SUMMARY"
+            echo '- **App Group 来源**: 工程通用默认值（不使用仓库 PH_WIDGET_GROUP）' >> "$GITHUB_STEP_SUMMARY"
           fi
           if [[ ! "$group" =~ ^group\.[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || [[ "$group" == *..* ]] || [[ "$group" == *. ]]; then
             echo "::error::无效的 App Group: ${group} (应为 group. 开头的合法标识)"
@@ -155,7 +159,7 @@ jobs:
           fi
           echo "PH_WIDGET_GROUP=$group" >> "$GITHUB_ENV"
           echo "- **小组件 App Group**：\`$group\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::当前为未签名构建；主 App 与小组件扩展须各自使用包含 $group 的描述文件签名。"
+          echo "::notice::当前为未签名构建；主 App 与 Widget 仍需共同获授权的 App Group 或 Keychain Access Group。"
 
       - name: 生成并校验深色主屏幕图标
         shell: bash
@@ -301,12 +305,12 @@ jobs:
               echo ""
               echo "## 预发布说明"
               echo "- 本次为 **Actions 手动预发布**，**不会**替代 [最新正式版](https://github.com/$GITHUB_REPOSITORY/releases/latest)。"
-              echo "- 嵌入 App Group: \`${PH_WIDGET_GROUP}\`（来自仓库变量或本次手动覆盖）。"
+              echo "- 嵌入 App Group: \`${PH_WIDGET_GROUP}\`（工程默认值、仓库配置或本次手动覆盖）。"
               echo "- 构建引用: \`${{ inputs.base_ref }}\` · 提交 \`${GITHUB_SHA:0:7}\`"
               echo ""
               echo "## 安装说明"
               echo "- \`ParcelHelper.ipa\` 为未签名 IPA，须自行签名后安装。"
-              echo "- 签名时主 App 与小组件扩展须使用包含上述 App Group 的描述文件。"
+              echo "- 签名时主 App 与小组件扩展须具有至少一个共同获授权的 App Group 或 Keychain Access Group。"
             } > build/release-notes.md
           else
             swift scripts/generate_release_notes.swift
