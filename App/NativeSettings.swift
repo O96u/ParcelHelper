@@ -1142,10 +1142,10 @@ struct HomeWidgetSettingsPage: View {
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Button("重新写入小组件数据") {
-                    store.persist()
+                    store.persist(forceWidgetReload: true)
                     writeStatus = "已请求写入共享快照；正在检查…"
                     Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(800))
+                        await store.flushPersistence()
                         writeStatus = HomeWidgetSharedStore.canReadSnapshot
                             ? "主 App 已读到共享快照，请回到桌面验证 Widget 是否能读取"
                             : (HomeWidgetSharedStore.isAvailable
@@ -1188,7 +1188,7 @@ struct RefreshSettingsPage: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("后台智能刷新") {
-                Text("后台由 iOS 调度，仅小米、丰巢等轻量接口可以尝试运行；强制关闭 App 后不保证更新。")
+                Text("后台由 iOS 调度：小米、丰巢及已启用的运单查询服务可尝试运行，即使当前没有包裹也可发现新件。网页登录只在前台执行；低电量、系统限制和强制关闭 App 均可能暂停后台刷新。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

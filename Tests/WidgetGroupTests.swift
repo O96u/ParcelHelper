@@ -12,6 +12,14 @@ import Foundation
         precondition(groups("", "com.example.unknown", true).isEmpty)
         precondition(groups("group.bad..id", "", false).isEmpty)
         precondition(groups("group.bad.", "com.example.app", false) == ["group.com.example.app"])
-        print("PASS: widget group candidates and validation")
+        precondition(RefreshPolicy.widgetDelay(hasSnapshot: false, pending: 0, transit: 0, preferredMinutes: 15) == 1800)
+        precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 2, transit: 0, preferredMinutes: 60) == 3600)
+        precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 0, transit: 2, preferredMinutes: 15) == 10800)
+        precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 0, transit: 0, preferredMinutes: 15) == 43200)
+        let now = Date()
+        precondition(RefreshPolicy.shouldReloadTimestamp(previous: .distantPast, current: now))
+        precondition(RefreshPolicy.shouldReloadTimestamp(previous: now.addingTimeInterval(-1800), current: now))
+        precondition(!RefreshPolicy.shouldReloadTimestamp(previous: now, current: now))
+        print("PASS: widget group candidates, refresh intervals and timestamp policy")
     }
 }

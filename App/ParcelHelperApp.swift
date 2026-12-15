@@ -159,10 +159,12 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
                     // Foreground-only update checks never sign or install an IPA.
                     Task { await ParcelUpdateCenter.shared.checkOnLaunch() }
                     _ = await NativeHomeRefresh.refresh()
+                    guard UIApplication.shared.applicationState == .active else { return }
                     await NativeWebAutoSync.shared.refreshAvailable()
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
+                        NativeWebAutoSync.shared.resumeForeground()
                         store.persist()
                         ParcelBackgroundRefresh.scheduleNext()
                         clipboardMonitor.checkOnForeground()
@@ -171,6 +173,10 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
                             guard UIApplication.shared.applicationState == .active else { return }
                             await NativeWebAutoSync.shared.refreshAvailable()
                         }
+                    } else if phase == .background {
+                        NativeWebAutoSync.shared.pauseForBackground()
+                        store.persist()
+                        ParcelBackgroundRefresh.scheduleNext()
                     }
                 }
                 // A foreground-only timer is needed when the user leaves the
@@ -254,7 +260,7 @@ private final class ParcelBGTaskCompletion {
         guard !scheduling else { return }
         scheduling = true
         let parcels = ParcelStore.shared.snapshot.parcels.filter {
-            $0.type == "delivery" && !$0.isDone && !$0.isSigned && $0.closed == nil
+            $0.type == "delivery" && ($0.isPending || $0.isTransit)
         }
         let interval = RefreshPolicy.backgroundDelay(
             hasPending: parcels.contains(where: { $0.isPending }),
@@ -294,6 +300,10 @@ private final class ParcelBGTaskCompletion {
         let work = Task { @MainActor in
             defer { running = false; watchdog?.cancel() }
             let succeeded = await refreshEligibleAccounts()
+            if !Task.isCancelled {
+                ParcelStore.shared.persist()
+                await ParcelStore.shared.flushPersistence()
+            }
             ParcelRunLog.record("后台刷新", succeeded && !Task.isCancelled ? "后台任务结束" : "后台任务失败或中断")
             completion.finish(task, success: succeeded && !Task.isCancelled)
         }
@@ -345,6 +355,9 @@ private final class ParcelBGTaskCompletion {
             if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
             if !found.isCached { current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000 }
             let changed = current.hasSyncedContentChange(comparedTo: previous)
+            if !found.isCached {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.home.lastRefresh")
+            }
             if current != previous { ParcelStore.shared.upsert(current) }
             if changed { await ParcelNotifications.notifyUpdate(previous: previous, current: current) }
             ParcelRunLog.record("后台刷新", found.isCached ? "物流使用缓存，未计入实时查询" : "已查询 1 件物流，更新 \(changed ? 1 : 0) 件")
@@ -360,10 +373,8 @@ private final class ParcelBGTaskCompletion {
             ParcelRunLog.record("后台刷新", "低电量模式，跳过查询")
             return true
         }
-        guard ParcelStore.shared.snapshot.parcels.contains(where: {
-            $0.type == "delivery" && ($0.isPending || $0.isTransit)
-        }) else { return true }
-
+        // Authorized lightweight account checks must also discover new
+        // parcels when the current local list is empty.
         let deadline = Date().addingTimeInterval(16)
         let now = Date().timeIntervalSince1970
         var jobs: [(platform: String, account: String?)] = []
@@ -374,7 +385,10 @@ private final class ParcelBGTaskCompletion {
             let last = UserDefaults.standard.double(forKey: "native.sync.success.fengchao." + account.id)
             if now - last >= 1800 { jobs.append(("fengchao", account.id)) }
         }
-        if NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled {
+        if (NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled),
+           ParcelStore.shared.snapshot.parcels.contains(where: {
+               $0.type == "delivery" && ($0.isPending || $0.isTransit)
+           }) {
             jobs.append(("waybill", nil))
         }
         guard !jobs.isEmpty else {

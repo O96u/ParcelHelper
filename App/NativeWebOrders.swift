@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import WebKit
+import UIKit
 
 // Native WebKit port of the order-discovery path in utils/net.ts and utils/jd.ts.
 // No bypass of platform challenge screens. Reads only in the user's logged-in
@@ -66,6 +67,7 @@ private struct WebShipment: Decodable {
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0
     private var pending: [String] = []
+    private var foregroundPaused = false
     private var isRunning = false
     private var timeoutTask: Task<Void, Never>?
     private var queueDecisions: [String: String] = [:]
@@ -87,6 +89,33 @@ private struct WebShipment: Decodable {
 
     private init() {}
 
+    func pauseForBackground() {
+        foregroundPaused = true
+        guard let platform = activePlatform, let accountID = activeAccountID else { return }
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        let job = platform + "|" + accountID
+        if ParcelAccounts.canSync(platform, accountID: accountID),
+           platform != "pdd" || PddAccountProtection.webAccessAllowed {
+            var captured = partialPackages
+            for index in captured.indices { captured[index].accountID = accountID }
+            if !captured.isEmpty { _ = NativeParcelSync.merge(captured, notifyNewArrival: false) }
+            if !pending.contains(job) { pending.insert(job, at: 0) }
+        }
+        // Invalidate all callbacks belonging to the suspended WebKit reader.
+        sequence += 1
+        partialPackages = []
+        activePlatform = nil
+        activeAccountID = nil
+        isRunning = false
+        ParcelRunLog.record(platform, "应用进入后台，暂停网页读取；已捕获的有效结果保留，回到前台继续")
+    }
+
+    func resumeForeground() {
+        foregroundPaused = false
+        startNext()
+    }
+
     func lastQueueDecision(_ platform: String, accountID: String) -> String {
         queueDecisions[platform + "|" + accountID] ?? "当前账号尚未加入同步队列"
     }
@@ -107,6 +136,8 @@ private struct WebShipment: Decodable {
     }
 
     func refreshAvailable() async {
+        guard !foregroundPaused, UIApplication.shared.applicationState == .active else { return }
+        startNext()
         // Foreground timer checks once a minute, but reading WebKit cookies
         // for every account each minute is unnecessary and power-hungry.
         let now = Date().timeIntervalSince1970
@@ -123,7 +154,8 @@ private struct WebShipment: Decodable {
 
     @discardableResult
     func request(_ platform: String, force: Bool = false, accountID: String? = nil) async -> Bool {
-        guard platform == "jd" || platform == "taobao" || platform == "pdd" else { return false }
+        guard !foregroundPaused, UIApplication.shared.applicationState == .active,
+              platform == "jd" || platform == "taobao" || platform == "pdd" else { return false }
         let selected = accountID ?? ParcelAccounts.activeID(for: platform)
         let job = platform + "|" + selected
 
@@ -149,7 +181,8 @@ private struct WebShipment: Decodable {
         guard ParcelAccounts.canSync(platform, accountID: selected),
               await ParcelAccounts.hasSession(platform, accountID: selected),
               ParcelAccounts.canSync(platform, accountID: selected),
-              ParcelAccounts.syncGeneration(selected) == generation else {
+              ParcelAccounts.syncGeneration(selected) == generation,
+              !foregroundPaused, UIApplication.shared.applicationState == .active else {
             queueDecisions[job] = "当前账号网页登录会话失效，请重新登录"
             ParcelRunLog.record(platform, "未排队：当前账号网页登录会话无效")
             return false
@@ -203,7 +236,8 @@ private struct WebShipment: Decodable {
     }
 
     private func startNext() {
-        guard activePlatform == nil, !pending.isEmpty else { return }
+        guard !foregroundPaused, UIApplication.shared.applicationState == .active,
+              activePlatform == nil, !pending.isEmpty else { return }
         let job = pending.removeFirst().components(separatedBy: "|")
         guard job.count == 2 else { startNext(); return }
         let platform = job[0], accountID = job[1]
@@ -268,6 +302,10 @@ private struct WebShipment: Decodable {
             UserDefaults.standard.set(syncedAt,
                                       forKey: "native.sync.success.pdd")
             UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
+            if let accountID = activeAccountID {
+                UserDefaults.standard.set(syncedAt, forKey: "native.sync.success.pdd." + accountID)
+            }
+            ParcelStore.shared.persist()
         }
         UserDefaults.standard.set(message, forKey: "native.sync.result.pdd")
         if let accountID = activeAccountID {
@@ -313,6 +351,7 @@ private struct WebShipment: Decodable {
             for index in scoped.indices { scoped[index].accountID = accountID }
             let baselineKey = "native.sync.baseline.web." + platform + "." + accountID
             let syncedAt = Date().timeIntervalSince1970
+            if failure == nil { UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh") }
             let merged = scoped.isEmpty ? 0 :
                 NativeParcelSync.merge(scoped,
                     notifyNewArrival: failure == nil &&
@@ -323,7 +362,6 @@ private struct WebShipment: Decodable {
                 (failure == nil ? "；已完成或重复包裹不会作为新件导入" : "；已保留有效结果"))
             if failure == nil {
                 if merged == 0 { ParcelStore.shared.persist() }
-                UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
                 UserDefaults.standard.set(true, forKey: baselineKey)
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + platform)
                 UserDefaults.standard.set(syncedAt,

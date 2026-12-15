@@ -169,7 +169,7 @@ import WidgetKit
             refreshMinutes: RefreshPolicy.minutes)
     }
 
-    func persist() {
+    func persist(forceWidgetReload: Bool = false) {
         // The widget records only picked-ID operations. Apply them in the
         // main app, and remove operation files only after the disk save succeeds.
         let widgetOps = HomeWidgetSharedStore.pendingPickedIDs()
@@ -199,7 +199,7 @@ import WidgetKit
                 let published = HomeWidgetSharedStore.writeWithChange(widgetSnapshot)
                 if published.saved {
                     HomeWidgetSharedStore.clearPicked(widgetOps)
-                    if published.changed {
+                    if published.changed || forceWidgetReload {
                         WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetSharedStore.kind)
                     }
                 }
@@ -211,6 +211,13 @@ import WidgetKit
         let enabled = snapshot.preferences.liveActivityEnabled
         Task { await LiveActivityCoordinator.update(with: enabled ? rows : []) }
     }
+    // Await queued atomic saves before reporting a background task completed.
+    func flushPersistence() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            persistenceQueue.async { continuation.resume() }
+        }
+    }
+
     func applySyncBatch(_ parcels: [Parcel]) {
         guard !parcels.isEmpty else { return }
         var next = snapshot

@@ -391,17 +391,18 @@ enum SyncJSON {
             }
             let baselineKey = "native.sync.baseline." + id + "." + selected
             let hadBaseline = UserDefaults.standard.bool(forKey: baselineKey)
+            let syncedAt = Date().timeIntervalSince1970
+            UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
             let count = merge(prepared, notifyNewArrival: hadBaseline)
+            if count == 0 { ParcelStore.shared.persist() }
             UserDefaults.standard.set(true, forKey: baselineKey)
             let result = NativeSyncResult(
                 name: id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
                 found: incoming.count, imported: count, errors: [])
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id + "." + selected)
-            let syncedAt = Date().timeIntervalSince1970
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id)
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id + "." + selected)
-            UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
             UserDefaults.standard.removeObject(forKey: retryKey)
             UserDefaults.standard.removeObject(forKey: failuresKey)
             return result

@@ -14,6 +14,21 @@ enum RefreshPolicy {
         if hasActive { return max(3 * 3600, preferred) }
         return max(12 * 3600, preferred)
     }
+
+    // WidgetKit uses this only as a suggested date, not an execution timer.
+    static func widgetDelay(hasSnapshot: Bool, pending: Int, transit: Int,
+                            preferredMinutes: Int) -> TimeInterval {
+        let preferred = TimeInterval(max(5, min(120, preferredMinutes)) * 60)
+        if !hasSnapshot || pending > 0 { return max(30 * 60, preferred) }
+        if transit > 0 { return max(3 * 3600, preferred) }
+        return max(12 * 3600, preferred)
+    }
+
+    static func shouldReloadTimestamp(previous: Date, current: Date) -> Bool {
+        guard current > previous else { return false }
+        return previous == .distantPast || current.timeIntervalSince(previous) >= 30 * 60 ||
+            !Calendar.current.isDate(previous, inSameDayAs: current)
+    }
 }
 
 
@@ -138,15 +153,23 @@ enum HomeWidgetSharedStore {
         guard let url = snapshotURL else { return (false, false) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(snapshot) else { return (false, false) }
         let previous = (try? Data(contentsOf: url))
             .flatMap { try? JSONDecoder().decode(HomeWidgetSnapshot.self, from: $0) }
         var lhs = snapshot
         var rhs = previous ?? .empty
         lhs.lastSync = .distantPast
         rhs.lastSync = .distantPast
-        let changed = previous == nil ||
+        let contentChanged = previous == nil ||
             (try? encoder.encode(lhs)) != (try? encoder.encode(rhs))
+        let timestampChanged = previous.map {
+            RefreshPolicy.shouldReloadTimestamp(previous: $0.lastSync, current: snapshot.lastSync)
+        } ?? false
+        let changed = contentChanged || timestampChanged
+        // Keep the last published timestamp as a stable baseline; a stream of
+        // successful no-change refreshes must not postpone it indefinitely.
+        var published = snapshot
+        if !changed, let previous { published.lastSync = previous.lastSync }
+        guard let data = try? encoder.encode(published) else { return (false, false) }
         do {
             if (try? Data(contentsOf: url)) != data {
                 try data.write(to: url, options: .atomic)
