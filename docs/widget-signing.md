@@ -40,7 +40,7 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 3. 下载生成的 IPA，使用 LCSign 等签名工具保留 Widget 扩展，并确认主 App、Widget 使用同一个被允许的 App Group。
 4. 安装后在 App 的「设置 → 小组件」确认「当前签名可访问」，再点击「重新写入小组件数据」。
 
-手动构建产生 **Pre-release**（例如 `v1.2.0-pre.42`），**不会**成为 Releases 页的 Latest。推送 `v1.2.x` 标签才是正式 Latest。GitHub 的 IPA 构建本身不会自动颁发签名权限。
+手动构建产生 **Pre-release**（例如 `v1.2.0-pre.42`），**不会**成为 Releases 页的 Latest。推送 `v1.2.x` 标签或显式修改 main 的 `.github/release-version` 版本请求才触发正式 Latest。GitHub 的 IPA 构建本身不会自动颁发签名权限。
 
 ## 构建配置
 
@@ -49,7 +49,7 @@ Xcode 工程中的 `PH_WIDGET_GROUP` 默认是示例值 `group.com.muxui.ParcelH
 GitHub Actions 构建未签名 IPA 时指定 Group ID：
 
 - **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**。优先采用显式 `widget_group`，其次在 `use_repository_widget_group` 勾选时采用仓库 Variables/Secrets 的 `PH_WIDGET_GROUP`，均无值时使用默认组。取消勾选且留空输入，可直接测试通用配置。产出为 Pre-release，不替换 Latest。
-- **正式版标签发版：** 维护者推送 `v1.2.x` 标签；始终使用 `group.com.muxui.ParcelHelper`，不读取仓库自定义 `PH_WIDGET_GROUP`。
+- **正式版标签发版：** 维护者推送 `v1.2.x` 标签，或显式更新 main 的 `.github/release-version`；始终使用 `group.com.muxui.ParcelHelper`，不读取仓库自定义 `PH_WIDGET_GROUP`。
 
 构建过程会检查**主 App 和 Widget 两份 Info.plist 的共享组值是否一致**。但构建是未签名的，此检查不代表设备安装时已有实际权限。
 

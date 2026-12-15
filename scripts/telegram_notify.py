@@ -18,6 +18,7 @@ RUN_NUMBER = os.environ["GITHUB_RUN_NUMBER"]
 RESULT = os.environ["BUILD_RESULT"].lower()
 EVENT = os.environ["GITHUB_EVENT_NAME"]
 REF_NAME = os.environ.get("GITHUB_REF_NAME", "")
+BUILD_RELEASE_TAG = os.environ.get("BUILD_RELEASE_TAG", "").strip()
 RUN_LINK = f"https://github.com/{REPO}/actions/runs/{RUN_ID}"
 RELEASES_LINK = f"https://github.com/{REPO}/releases"
 
@@ -38,6 +39,8 @@ def release_info():
     override = os.environ.get("TELEGRAM_RELEASE_TAG", "").strip()
     if override:
         return next((r for r in releases if r.get("tag_name") == override), None)
+    if BUILD_RELEASE_TAG:
+        return next((r for r in releases if r.get("tag_name") == BUILD_RELEASE_TAG), None)
     if EVENT == "workflow_dispatch":
         wanted = f"-pre.{RUN_NUMBER}"
         return next((r for r in releases if r.get("tag_name", "").endswith(wanted)), None)
@@ -169,8 +172,8 @@ def main():
         status = {"failure": "构建失败", "cancelled": "构建取消", "skipped": "构建跳过"}.get(RESULT, "构建未成功")
         message = (
             f"<b>包裹助手｜{status}</b>\n"
-            f"触发方式：{'手动构建' if EVENT == 'workflow_dispatch' else '标签自动构建'}\n"
-            f"引用：<code>{html.escape(REF_NAME)}</code>\n"
+            f"触发方式：{'手动构建' if EVENT == 'workflow_dispatch' else '正式版构建'}\n"
+            f"引用：<code>{html.escape(BUILD_RELEASE_TAG or REF_NAME)}</code>\n"
             f"<a href=\"{RUN_LINK}\">查看构建日志</a>"
         )
         return 0 if send("sendMessage", {**common, "text": message, "parse_mode": "HTML"}) else 1
@@ -179,7 +182,7 @@ def main():
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         print("::warning::读取 GitHub Release 失败，仍尝试发送 IPA。")
         release = None
-    tag = (release or {}).get("tag_name") or os.environ.get("TELEGRAM_RELEASE_TAG") or REF_NAME
+    tag = (release or {}).get("tag_name") or os.environ.get("TELEGRAM_RELEASE_TAG") or BUILD_RELEASE_TAG or REF_NAME
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-pre\.[0-9]+)?", tag):
         print("::error::无法从 Release 识别合法版本号，取消发送，避免文件名称错误。")
         return 1
