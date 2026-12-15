@@ -183,7 +183,7 @@ jobs:
           fi
           echo "PH_WIDGET_GROUP=$group" >> "$GITHUB_ENV"
           echo "- **小组件 App Group**：\`$group\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::当前为未签名构建；主 App 与 Widget 仍需共同获授权的 App Group 或 Keychain Access Group。"
+          echo "::notice::当前为未签名构建；主 App 与 Widget 仍需共同获授权且与构建配置一致的 App Group。"
 
       - name: 生成并校验深色主屏幕图标
         shell: bash
@@ -334,7 +334,7 @@ jobs:
               echo ""
               echo "## 安装说明"
               echo "- \`ParcelHelper.ipa\` 为未签名 IPA，须自行签名后安装。"
-              echo "- 签名时主 App 与小组件扩展须具有至少一个共同获授权的 App Group 或 Keychain Access Group。"
+              echo "- 签名时主 App 与小组件扩展须具有同一个与构建配置一致且实际获授权的 App Group。"
             } > build/release-notes.md
           else
             swift scripts/generate_release_notes.swift

@@ -48,7 +48,7 @@
 平台页面、私有接口及登录策略可能随时变化，**不保证所有订单均能同步**。京东网页同步逐笔查询物流，单笔页面超时会跳过继续下一笔；即使整轮未完成，已提取的有效物流也会保留，运行日志区分「部分保存」与「完整成功」。重要取件信息请以快递公司或平台官方页面为准。
 
 
-小组件使用构建 App Group、当前 Bundle ID 派生的合法共享组及获授权的 Keychain Sharing 备用通道；双通道可用时同步快照。正式版自动构建始终使用 `group.com.muxui.ParcelHelper`，忽略仓库 `PH_WIDGET_GROUP`。手动预发布可选填 `widget_group` 或使用仓库变量/Secret `PH_WIDGET_GROUP`；取消勾选 `use_repository_widget_group` 并留空 `widget_group` 可测试通用 IPA。实际共享权限仍取决于两份签名。拼多多登录页提供扫码辅助：仅在官方网页显示二维码时保存并打开官方 App，需自行选择相册、确认并完成安全验证；双端共存需 iOS 真机验证。
+小组件通过构建指定的 App Group 共享快照；主 App 和 Widget 必须具有同一个实际获授权的组。正式版自动构建始终使用 `group.com.muxui.ParcelHelper`，忽略仓库 `PH_WIDGET_GROUP`。手动预发布可选填 `widget_group` 或使用仓库变量/Secret `PH_WIDGET_GROUP`；取消勾选 `use_repository_widget_group` 并留空 `widget_group` 可测试通用 IPA。实际共享权限仍取决于两份签名。拼多多登录页提供扫码辅助：仅在官方网页显示二维码时保存并打开官方 App，需自行选择相册、确认并完成安全验证；双端共存需 iOS 真机验证。
 
 ## 多账号管理
 

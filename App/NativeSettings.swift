@@ -1119,15 +1119,7 @@ struct HomeWidgetSettingsPage: View {
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
                 }
-                LabeledContent("当前 Bundle ID", value: Bundle.main.bundleIdentifier ?? "未知")
-                    .font(.caption)
-                LabeledContent("实际可访问共享组", value: HomeWidgetSharedStore.activeGroups.isEmpty ? "未授权" : HomeWidgetSharedStore.activeGroups.joined(separator: "\n"))
-                    .font(.caption)
-                LabeledContent("Keychain Sharing", value: HomeWidgetSharedStore.keychainReadable ? "已读到快照" : (HomeWidgetSharedStore.keychainGroup == nil ? "不可用" : "候选组可尝试"))
-                if let keychain = HomeWidgetSharedStore.keychainGroup {
-                    LabeledContent("钥匙串共享组", value: keychain).font(.caption)
-                }
-                Text("使用合法 App Group 和获授权的 Keychain 共享组发布包裹快照。两端需至少有一个共同通道；本页仅验证主 App，仍需桌面组件真机验证。")
+                Text("主 App 与 Widget 必须通过签名获得同一个 App Group，且与构建共享组一致。本页仅验证主 App 的访问权限。若不匹配，请使用自定义共享组手动构建。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Link(destination: URL(string: "https://github.com/O96u/ParcelHelper/actions/workflows/build-ipa.yml")!) {
@@ -1135,7 +1127,7 @@ struct HomeWidgetSettingsPage: View {
                         .font(.subheadline)
                 }
                 if !HomeWidgetSharedStore.isAvailable {
-                    Label("未找到可用共享通道，请检查主 App 与 Widget 签名。",
+                    Label("当前签名无法访问构建 App Group，请检查主 App 与 Widget 签名。",
                           systemImage: "exclamationmark.shield")
                         .font(.footnote).foregroundStyle(.orange)
                 } else if HomeWidgetSharedStore.canReadSnapshot {
@@ -1154,7 +1146,7 @@ struct HomeWidgetSettingsPage: View {
                             ? "主 App 已读到共享快照，请回到桌面验证 Widget 是否能读取"
                             : (HomeWidgetSharedStore.isAvailable
                                ? "未读到共享快照，请检查存储写入情况"
-                               : "当前签名没有可用共享通道，请检查签名")
+                               : "当前签名无法访问构建共享组，请检查签名")
                     }
                 }
                 if let writeStatus {

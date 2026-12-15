@@ -406,7 +406,7 @@ struct ParcelHomeContent<PickupAction: View>: View {
         Group {
             if !sharedGroupReady {
                 issue("未配置小组件共享",
-                      explanation: "请检查 App 与 Widget 的共同共享签名权限",
+                      explanation: "请检查 App 与 Widget 的 App Groups 签名",
                       icon: "lock.shield")
             } else if !snapshotReady {
                 issue("还没有共享包裹数据",

@@ -7,8 +7,6 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
-	<key>ParcelHelperWidgetKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)com.muxui.ParcelHelper.widgetdata</string>
 	<key>ParcelHelperWidgetGroup</key>
 	<string>$(PH_WIDGET_GROUP)</string>
 	<key>CFBundleShortVersionString</key>

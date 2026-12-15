@@ -17,17 +17,9 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 
 不要直接复制别人证书详情中的 Group 名称。Group ID 必须属于自己有效的描述文件；第三方签名不保证 App Group 数据共享可用。
 
-## Keychain Sharing 备用通道
+## 共享方式
 
-主 App 与 Widget 可通过相同、实际获签名许可的 Keychain Access Group 交换本地包裹摘要。工程默认请求 `$(AppIdentifierPrefix)com.muxui.ParcelHelper.widgetdata`，运行时也尝试当前主 Bundle ID 派生的同团队组。签名器必须真实保留或配置共同 Keychain 权限；仅有 Bundle ID 仍不足以访问。App 原本的默认钥匙串组保留在首位，避免改变现有账号凭证存储。备选共享仅存小组件快照与逐包裹操作 ID，不存账号 Cookie 或 Token；设备首次解锁后可访问，不同步至 iCloud。快照有 64 KiB 上限。
-
-两通道同时可用时发布同一份快照并按发布时间读取；操作 ID 独立保存、成功落盘且对应快照不再待取后清除。主 App 诊断不是 Widget 权限的证明，必须在真机添加组件、修改包裹、标记已取、重启及解锁后验证。若签名器不提供共同 App Group 或 Keychain 组，仍无法共享。
-
-## Bundle ID 自动适配
-
-主 App 和以 `.widget` 结尾的 Widget 扩展检查原构建组与 `group.<实际主 App Bundle ID>`，对所有合法可访问的候选组同步快照，避免两端组选择不一致。只使用系统返回的合法共享容器，不扫描其他应用、也不导入沙盒扩展 Token。两份签名必须允许同一个组；若两边没有任何共同组，仍应在签名时明确配置相同的组。App 内诊断只能证明主 App 可访问，实际 Widget 需真机确认。
-
-正式版使用工程默认组；手动构建可使用仓库配置或临时指定组，关闭 `use_repository_widget_group` 且留空 `widget_group` 则使用工程默认组。若签名器不能提供共同授权组，仍需配置实际获授权的组。
+桌面小组件仅通过配置的 App Group 交换本地包裹快照。默认 IPA 不会为重签名证书自动获得共享权限；若默认组未获授权，请使用自己证书支持的组手动构建。主 App 的诊断不代表 Widget 已通过验证。
 
 ## 自己的 App Group：最简步骤
 
