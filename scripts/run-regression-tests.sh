@@ -21,4 +21,5 @@ run_swift performance Shared/Models.swift Tests/ParcelPerformanceTests.swift
 echo "== JD order fixtures =="
 node Tests/JDOrdersHookTests.mjs
 node Tests/CainiaoIdentityPhaseTests.mjs
+node Tests/PddVisibleQRTests.mjs
 echo "PASS: all offline regression suites"

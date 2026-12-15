@@ -426,7 +426,7 @@ struct PlatformAccountsPage: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("推荐使用官方网页提供的扫码登录；是否能与官方 App 同时在线取决于平台。手机号网页登录可能使官方 App 退出。")
+            Text("仅在拼多多官方页面提供扫码入口时支持扫码辅助。网页登录可能使官方 App 退出，双端共存取决于平台。")
         }
         .alert(
             "确认解除授权？",
@@ -787,7 +787,7 @@ private struct PlatformAccountDetail: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("推荐使用官方网页提供的扫码登录；是否能与官方 App 同时在线取决于平台。手机号网页登录可能使官方 App 退出。")
+            Text("仅在拼多多官方页面提供扫码入口时支持扫码辅助。网页登录可能使官方 App 退出，双端共存取决于平台。")
         }
         .alert("解除 " + platform.title + " 授权？",
                isPresented: $showRevokeConfirmation) {
@@ -955,6 +955,8 @@ struct PlatformWebLogin: UIViewRepresentable {
                 guard let coordinator, let view, let button, let status else { return }
                 coordinator.startPddQR(in: view, button: button, status: status)
             }, for: .touchUpInside)
+            bar.isHidden = true
+            context.coordinator.configurePddQR(bar: bar, button: button, status: status)
             stack.addArrangedSubview(bar)
         }
         stack.addArrangedSubview(view)
@@ -983,7 +985,17 @@ struct PlatformWebLogin: UIViewRepresentable {
         private var didLoadPage = false
         private var jdOrderPageLoaded = false
         private var pddQRTask: Task<Void, Never>?
+        private var pddProbeTask: Task<Void, Never>?
+        private weak var pddQRBar: UIStackView?
+        private weak var pddQRButton: UIButton?
+        private weak var loginWebView: WKWebView?
+        private var pddPageGeneration = 0
         private var attached = false
+
+        func configurePddQR(bar: UIStackView, button: UIButton, status: UILabel) {
+            pddQRBar = bar
+            pddQRButton = button
+        }
 
         init(platformID: String, accountID: String?, onAuthenticated: @escaping () -> Void) {
             self.platformID = platformID
@@ -993,13 +1005,22 @@ struct PlatformWebLogin: UIViewRepresentable {
 
         func attach(to view: WKWebView) {
             attached = true
+            loginWebView = view
             view.configuration.websiteDataStore.httpCookieStore.add(self)
+            if platformID == "pdd" {
+                NotificationCenter.default.addObserver(self, selector: #selector(pddDidBecomeActive),
+                    name: UIApplication.didBecomeActiveNotification, object: nil)
+            }
         }
 
         func detach(from view: WKWebView) {
             attached = false
+            pddPageGeneration += 1
+            pddProbeTask?.cancel()
             pddQRTask?.cancel()
             verification?.cancel()
+            NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+            loginWebView = nil
             view.configuration.websiteDataStore.httpCookieStore.remove(self)
         }
 
@@ -1036,8 +1057,23 @@ struct PlatformWebLogin: UIViewRepresentable {
             return nil
         }
 
+        @objc private func pddDidBecomeActive() {
+            guard attached, !completed, platformID == "pdd", let view = loginWebView else { return }
+            scheduleVerification()
+            probePddQR(in: view)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard platformID == "pdd" else { return }
+            pddPageGeneration += 1
+            pddProbeTask?.cancel()
+            pddQRTask?.cancel()
+            pddQRBar?.isHidden = true
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             didLoadPage = true
+            if platformID == "pdd" { probePddQR(in: webView) }
             if platformID == "jd" {
                 let host = webView.url?.host?.lowercased() ?? ""
                 let path = webView.url?.path.lowercased() ?? ""
@@ -1048,9 +1084,10 @@ struct PlatformWebLogin: UIViewRepresentable {
                (host == "yangkeduo.com" || host.hasSuffix(".yangkeduo.com") ||
                 host == "pinduoduo.net" || host.hasSuffix(".pinduoduo.net")) {
                 webView.evaluateJavaScript(Self.pddTokenScript) { [weak self] value, _ in
-                    guard let self else { return }
+                    guard let self, self.attached, !self.completed else { return }
                     if let token = value as? String, !token.isEmpty {
                         Task { @MainActor in
+                            guard self.attached, !self.completed else { return }
                             PddSessionVault.save(token, for: self.accountID)
                             self.scheduleVerification()
                         }
@@ -1094,6 +1131,35 @@ struct PlatformWebLogin: UIViewRepresentable {
             (url?.port == nil || url?.port == 443)
         }
 
+        // Never advertise QR login when the platform does not offer it.
+        // A brief bounded probe covers delayed rendering of the official page.
+        @MainActor
+        private func probePddQR(in view: WKWebView) {
+            pddProbeTask?.cancel()
+            guard attached, !completed, Self.isPddQRPage(view.url) else {
+                pddQRBar?.isHidden = true
+                return
+            }
+            guard pddQRTask == nil else { return }
+            let generation = pddPageGeneration
+            pddProbeTask = Task { @MainActor [weak self, weak view] in
+                guard let self, let view else { return }
+                for attempt in 0..<16 {
+                    guard self.attached, !self.completed, !Task.isCancelled,
+                          self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
+                    let available = (try? await view.evaluateJavaScript(Self.pddHasVisibleQR)) as? Bool ?? false
+                    guard self.attached, !self.completed, !Task.isCancelled,
+                          self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
+                    self.pddQRBar?.isHidden = !available
+                    if available { return }
+                    if attempt < 15 {
+                        do { try await Task.sleep(for: .milliseconds(500)) }
+                        catch { return }
+                    }
+                }
+            }
+        }
+
         @MainActor
         func startPddQR(in view: WKWebView, button: UIButton, status: UILabel) {
             guard platformID == "pdd", attached, !completed, pddQRTask == nil else { return }
@@ -1101,18 +1167,34 @@ struct PlatformWebLogin: UIViewRepresentable {
                 status.text = "请先进入拼多多官方登录页，再使用扫码登录。"
                 return
             }
+            pddProbeTask?.cancel()
+            let generation = pddPageGeneration
             button.isEnabled = false
-            status.text = "正在等待官方登录二维码…"
+            status.text = "正在打开官方扫码入口…"
             pddQRTask = Task { @MainActor [weak self, weak view, weak button, weak status] in
                 guard let self else { return }
-                defer { self.pddQRTask = nil; button?.isEnabled = true }
+                defer {
+                    self.pddQRTask = nil
+                    button?.isEnabled = true
+                    if self.pddPageGeneration != generation, let view, self.attached {
+                        self.probePddQR(in: view)
+                    }
+                }
                 guard let view else { return }
                 do {
-                    _ = try await view.evaluateJavaScript(Self.pddOpenVisibleQR)
+                    let opened = try await view.evaluateJavaScript(Self.pddOpenVisibleQR) as? Bool ?? false
+                    guard self.attached, !self.completed, !Task.isCancelled,
+                          self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
+                    guard opened else {
+                        status?.text = "当前官方页面不提供扫码登录。"
+                        self.pddQRBar?.isHidden = true
+                        return
+                    }
+                    status?.text = "正在等待官方登录二维码…"
                     var image: UIImage?
                     for _ in 0..<20 {
                         guard self.attached, !self.completed, !Task.isCancelled,
-                              Self.isPddQRPage(view.url) else { return }
+                              self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
                         if let raw = try await view.evaluateJavaScript(Self.pddVisibleQR) as? String,
                            raw.utf8.count <= 512_000,
                            let bytes = Data(base64Encoded: raw),
@@ -1125,12 +1207,12 @@ struct PlatformWebLogin: UIViewRepresentable {
                         try await Task.sleep(for: .milliseconds(500))
                     }
                     guard let image else {
-                        status?.text = "当前页面没有提供扫码入口或二维码。可继续使用官方网页登录。"
+                        status?.text = "二维码未就绪或已失效，请在官方页面刷新后重试。"
                         return
                     }
                     let authorization = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
                     guard self.attached, !self.completed, !Task.isCancelled,
-                          Self.isPddQRPage(view.url) else { return }
+                          self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
                     guard authorization == .authorized || authorization == .limited else {
                         status?.text = "未允许添加照片，可在系统设置中授权后重试。"
                         return
@@ -1153,7 +1235,7 @@ struct PlatformWebLogin: UIViewRepresentable {
                         PHAssetChangeRequest.creationRequestForAsset(from: padded)
                     }
                     guard self.attached, !self.completed, !Task.isCancelled,
-                          Self.isPddQRPage(view.url) else { return }
+                          self.pddPageGeneration == generation, Self.isPddQRPage(view.url) else { return }
                     status?.text = "已保存。请在拼多多扫一扫 → 相册选取最新二维码，确认后返回；用完请删除该照片。"
                     if let appURL = URL(string: "pinduoduo://") {
                         UIApplication.shared.open(appURL, options: [:]) { opened in
@@ -1168,10 +1250,23 @@ struct PlatformWebLogin: UIViewRepresentable {
             }
         }
 
+        private static let pddHasVisibleQR = #"""
+        (function(){
+          if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return false;
+          var visible=function(e){
+            return !!e && e.getClientRects().length>0 &&
+              getComputedStyle(e).visibility==='visible' &&
+              getComputedStyle(e).display!=='none' && getComputedStyle(e).opacity!=='0';
+          };
+          return visible(document.querySelector('.qr-code-login-container')) ||
+                 visible(document.querySelector('#login .login-box .qrcode-login'));
+        })()
+        """#
+
         private static let pddOpenVisibleQR = #"""
         (function(){
           if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return false;
-          var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';};
+          var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && getComputedStyle(e).display!=='none' && getComputedStyle(e).opacity!=='0';};
           if(visible(document.querySelector('.qr-code-login-container')))return true;
           var button=document.querySelector('#login .login-box .qrcode-login');
           if(visible(button)){button.click();return true;}
@@ -1182,7 +1277,7 @@ struct PlatformWebLogin: UIViewRepresentable {
         private static let pddVisibleQR = #"""
         (function(){
           if(window.top!==window || location.origin!=='https://m.pinduoduo.net' || location.pathname!=='/login.html')return '';
-          var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible';};
+          var visible=function(e){return !!e && e.getClientRects().length>0 && getComputedStyle(e).visibility==='visible' && getComputedStyle(e).display!=='none' && getComputedStyle(e).opacity!=='0';};
           var container=document.querySelector('.qr-code-login-container');
           if(!visible(container) || visible(container.querySelector('.qr-code-mask')) || visible(container.querySelector('.success-area')))return '';
           var image=container.querySelector('.qr-code-wrapper img.qr-code-box') || container.querySelector('.qr-code-wrapper img');
