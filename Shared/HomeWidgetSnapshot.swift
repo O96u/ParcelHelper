@@ -109,26 +109,24 @@ enum HomeWidgetSharedStore {
         }
     }
 
-    private static var activeContainer: (id: String, url: URL)? {
+    private static var activeContainers: [(id: String, url: URL)] {
         let candidates = groupCandidates(configured: configuredGroup,
                                          bundleID: Bundle.main.bundleIdentifier ?? "",
                                          isWidget: Bundle.main.bundleURL.pathExtension == "appex")
         #if os(iOS) || os(macOS)
-        for group in candidates {
-            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group),
-               FileManager.default.fileExists(atPath: url.path) {
-                return (group, url)
-            }
+        return candidates.compactMap { group in
+            guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group),
+                  FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (group, url)
         }
+        #else
+        return []
         #endif
-        return nil
     }
 
-    private static var groupURL: URL? { activeContainer?.url }
-
-    static var activeGroup: String? { activeContainer?.id }
-
-    static var isAvailable: Bool { groupURL != nil || !WidgetKeychain.groups.isEmpty }
+    static var activeGroup: String? { activeContainers.first?.id }
+    static var activeGroups: [String] { activeContainers.map { $0.id } }
+    static var isAvailable: Bool { !activeContainers.isEmpty || !WidgetKeychain.groups.isEmpty }
     static var keychainGroup: String? { WidgetKeychain.groups.first }
     static var keychainReadable: Bool {
         WidgetKeychain.groups.contains { group in
@@ -137,8 +135,8 @@ enum HomeWidgetSharedStore {
         }
     }
 
-    private static var snapshotURL: URL? { groupURL?.appendingPathComponent(filename) }
-    private static var operationsURL: URL? { groupURL?.appendingPathComponent("parcelhelper-ops", isDirectory: true) }
+    private static var snapshotURLs: [URL] { activeContainers.map { $0.url.appendingPathComponent(filename) } }
+    private static var operationsURLs: [URL] { activeContainers.map { $0.url.appendingPathComponent("parcelhelper-ops", isDirectory: true) } }
 
     private static var copies: [(data: Data, snapshot: HomeWidgetSnapshot)] {
         var result: [(Data, HomeWidgetSnapshot)] = []
@@ -147,7 +145,7 @@ enum HomeWidgetSharedStore {
                 result.append((data, model))
             }
         }
-        if let url = snapshotURL { append(try? Data(contentsOf: url)) }
+        for url in snapshotURLs { append(try? Data(contentsOf: url)) }
         for group in WidgetKeychain.groups {
             append(WidgetKeychain.read(group: group, service: WidgetKeychain.snapshotService, account: "snapshot"))
         }
@@ -198,7 +196,7 @@ enum HomeWidgetSharedStore {
         var repaired = false
         // Publish to every authorized route so the extension can choose the
         // newest valid copy even when the signing tool grants asymmetric groups.
-        if let url = snapshotURL {
+        for url in snapshotURLs {
             do {
                 let old = try? Data(contentsOf: url)
                 if old != data { try data.write(to: url, options: .atomic); repaired = true }
@@ -229,7 +227,7 @@ enum HomeWidgetSharedStore {
         guard read().pending.contains(where: { $0.id == id }) else { return false }
         var saved = false
         let data = Data(id.utf8)
-        if let dir = operationsURL {
+        for dir in operationsURLs {
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 try data.write(to: dir.appendingPathComponent(id + ".txt"), options: .atomic)
@@ -244,8 +242,8 @@ enum HomeWidgetSharedStore {
 
     static func pendingPickedIDs() -> [String] {
         var ids = Set<String>()
-        if let dir = operationsURL,
-           let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+        for dir in operationsURLs {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for file in files where file.pathExtension == "txt" {
                 let id = file.deletingPathExtension().lastPathComponent
                 if UUID(uuidString: id) != nil { ids.insert(id) }
@@ -265,7 +263,8 @@ enum HomeWidgetSharedStore {
             let pending = Set(snapshot.pending.map { $0.id })
             return ids.filter { UUID(uuidString: $0) != nil && !pending.contains($0) }
         }
-        if let dir = operationsURL, let url = snapshotURL {
+        for dir in operationsURLs {
+            let url = dir.deletingLastPathComponent().appendingPathComponent(filename)
             for id in removable(try? Data(contentsOf: url)) {
                 try? FileManager.default.removeItem(at: dir.appendingPathComponent(id + ".txt"))
             }

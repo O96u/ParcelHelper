@@ -129,4 +129,4 @@ ParcelHelper 在设计与实现中参考、借鉴了以下社区作品（感谢�
 
 ## 开发验证
 
-在仓库根目录运行 `bash scripts/run-regression-tests.sh`（Swift 编译器和 Node.js 22），使用本地合成样本验证数据模型、历史数据兼容、状态分类、剪贴板、抖音解析、京东订单及性能基线。GitHub Actions 中可手动执行 [PR Swift Build](../../actions/workflows/pr-validation.yml) 检查主 App 和小组件的模拟器编译；正式与手动 IPA 构建均在打包前执行同一套回归测试。普通 main 提交不会自动构建。实际平台授权、真机滑动、系统后台调度、灵动岛及签名后的 App Groups 仍需真机验证。
+在仓库根目录运行 `bash scripts/run-regression-tests.sh`（Swift 编译器和 Node.js 22），使用本地合成样本验证数据模型、历史数据兼容、状态分类、剪贴板、抖音解析、京东订单及性能基线。GitHub Actions 中可手动执行 [PR Swift Build](../../actions/workflows/pr-validation.yml) 检查主 App 和小组件的模拟器编译；正式与手动 IPA 构建均在打包前执行同一套回归测试。main 源码提交自动执行无签名模拟器编译及离线回归，不生成 IPA 或发布版本。实际平台授权、真机滑动、系统后台调度、灵动岛及签名后的 App Groups 仍需真机验证。

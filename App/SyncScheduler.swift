@@ -24,6 +24,7 @@ import SwiftUI
         // An unstructured Task does not inherit the view task's cancellation.
         let worker = Task { @MainActor () -> [String] in
             let results = await performRefresh(force: force)
+            ParcelBackgroundRefresh.scheduleNext()
             activeRefresh = nil
             return results
         }

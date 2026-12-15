@@ -306,6 +306,7 @@ private struct WebShipment: Decodable {
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success.pdd." + accountID)
             }
             ParcelStore.shared.persist()
+            ParcelBackgroundRefresh.scheduleNext()
         }
         UserDefaults.standard.set(message, forKey: "native.sync.result.pdd")
         if let accountID = activeAccountID {
@@ -366,6 +367,7 @@ private struct WebShipment: Decodable {
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + platform)
                 UserDefaults.standard.set(syncedAt,
                                           forKey: "native.sync.success." + platform + "." + accountID)
+                ParcelBackgroundRefresh.scheduleNext()
                 description = "\(platform == "jd" ? "京东" : "淘宝")：识别 \(scoped.count) 件，导入或更新 \(merged) 件。"
             } else if let failure {
                 description = "\(platform == "jd" ? "京东" : "淘宝")：本轮已保留 \(scoped.count) 件有效物流（合并 \(merged) 件），但仍有订单未完成：" + failure

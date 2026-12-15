@@ -353,6 +353,7 @@ private final class ParcelBGTaskCompletion {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.refresh.lastFinished")
                 if !persisted { UserDefaults.standard.set("本地保存失败", forKey: "native.bg.refresh.lastResult") }
             }
+            if !Task.isCancelled { scheduleNext() }
             ParcelRunLog.record("后台刷新", success ? "后台任务结束" : "后台任务失败或中断")
             completion.finish(task, success: success)
         }

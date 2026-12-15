@@ -1121,7 +1121,7 @@ struct HomeWidgetSettingsPage: View {
                 }
                 LabeledContent("当前 Bundle ID", value: Bundle.main.bundleIdentifier ?? "未知")
                     .font(.caption)
-                LabeledContent("实际可访问共享组", value: HomeWidgetSharedStore.activeGroup ?? "未授权")
+                LabeledContent("实际可访问共享组", value: HomeWidgetSharedStore.activeGroups.isEmpty ? "未授权" : HomeWidgetSharedStore.activeGroups.joined(separator: "\n"))
                     .font(.caption)
                 LabeledContent("Keychain Sharing", value: HomeWidgetSharedStore.keychainReadable ? "已读到快照" : (HomeWidgetSharedStore.keychainGroup == nil ? "不可用" : "候选组可尝试"))
                 if let keychain = HomeWidgetSharedStore.keychainGroup {
