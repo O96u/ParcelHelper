@@ -365,8 +365,7 @@ struct ParcelLaunchUpdateDialog: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
-                        .frame(maxHeight: min(240, max(100, geometry.size.height * 0.32)))
-                        .defaultScrollAnchor(.top)
+                        .frame(height: min(release.notes.count > 180 ? 240 : 112, max(72, geometry.size.height * 0.32)))
                         if openFailed {
                             Text("无法打开 LCSign，请确认已安装支持 URL Scheme 的版本，或前往发布页下载。")
                                 .font(.footnote)
@@ -424,7 +423,7 @@ struct ParcelLaunchUpdateDialog: View {
                 .scrollIndicators(.hidden)
             }
         }
-        .accessibilityAddTraits(.isModal)
+        .accessibilityElement(children: .contain)
         .accessibilityAction(.escape) { if !opening { onDismiss() } }
         .onAppear { titleFocused = true }
         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
