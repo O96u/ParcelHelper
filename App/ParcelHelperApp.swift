@@ -130,6 +130,11 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
 
     @StateObject private var store = ParcelStore.shared
     @StateObject private var clipboardMonitor = ClipboardParcelMonitor()
+    @StateObject private var updateCenter = ParcelUpdateCenter.shared
+    private var showLaunchUpdate: Bool {
+        scenePhase == .active && updateCenter.launchOffer != nil &&
+        clipboardMonitor.candidate == nil && clipboardMonitor.outcome == nil
+    }
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("native.appearance.color") private var themeColor = "blue"
     @State private var didCheckInitialNotificationPermission = false
@@ -209,6 +214,15 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
                     }
                 } message: {
                     Text(clipboardMonitor.candidate?.summary ?? clipboardMonitor.outcome ?? "")
+                }
+                .disabled(showLaunchUpdate)
+                .accessibilityHidden(showLaunchUpdate)
+                .overlay {
+                    if showLaunchUpdate, let release = updateCenter.launchOffer {
+                        ParcelLaunchUpdateDialog(release: release) {
+                            updateCenter.dismissLaunchOffer()
+                        }
+                    }
                 }
                 .onOpenURL { url in
                     guard url.scheme == "parcelhelper", url.host == "parcel" else { return }

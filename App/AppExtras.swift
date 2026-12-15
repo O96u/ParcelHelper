@@ -14,11 +14,36 @@ struct ParcelUpdateRelease: Identifiable {
     let publishedAt: Date?
 
     var id: String { tag }
+
+    // Official release CI uses major*1,000,000 + minor*1,000 + patch.
+    var buildNumber: String? { ParcelUpdateVersions.releaseBuild(version) }
+    var displayVersion: String {
+        buildNumber.map { version + " (" + $0 + ")" } ?? version
+    }
+
+    var formattedNotes: AttributedString {
+        let text = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limited = String(text.prefix(24_000))
+        let display = limited.isEmpty ? "此版本没有提供更新说明。" : limited
+        return (try? AttributedString(markdown: display,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(display)
+    }
 }
 
 enum ParcelUpdateVersions {
     static var installed: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    }
+
+    static var installedDisplay: String {
+        guard let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else { return installed }
+        return installed + " (" + build + ")"
+    }
+
+    static func releaseBuild(_ raw: String) -> String? {
+        guard let parts = numbers(raw), parts[0] <= 999, parts[1] <= 999, parts[2] <= 999 else { return nil }
+        return String(parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2])
     }
 
     static func numbers(_ raw: String) -> [Int]? {
@@ -40,6 +65,7 @@ enum ParcelUpdateVersions {
     static let shared = ParcelUpdateCenter()
 
     @Published private(set) var latest: ParcelUpdateRelease?
+    @Published private(set) var launchOffer: ParcelUpdateRelease?
     @Published private(set) var checking = false
     @Published private(set) var downloading = false
     @Published private(set) var progress: Double = 0
@@ -68,11 +94,39 @@ enum ParcelUpdateVersions {
         guard !didCheckOnLaunch else { return }
         didCheckOnLaunch = true
         guard UserDefaults.standard.object(forKey: Self.autoCheckKey) as? Bool ?? true else { return }
-        await check(force: false)
+        let succeeded = await check(force: false)
+        if succeeded { launchOffer = available }
     }
 
-    func check(force: Bool = false) async {
-        guard !checking else { return }
+    func dismissLaunchOffer() { launchOffer = nil }
+
+    // Only pass our validated HTTPS release asset to the explicitly selected
+    // signing app. The user still confirms signing and installation in LCSign.
+    static func lcSignURL(for release: ParcelUpdateRelease) -> URL? {
+        guard let ipa = release.ipa,
+              validAsset(ipa, tag: release.tag) else { return nil }
+        var components = URLComponents()
+        components.scheme = "loadcontroller"
+        components.host = "import"
+        // Encode the entire nested URL, including any reserved characters.
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard let encoded = ipa.absoluteString.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        components.percentEncodedQuery = "url=" + encoded
+        return components.url
+    }
+
+    func openLCSign(_ release: ParcelUpdateRelease) async -> Bool {
+        guard let url = Self.lcSignURL(for: release) else { return false }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            UIApplication.shared.open(url, options: [:]) { opened in
+                continuation.resume(returning: opened)
+            }
+        }
+    }
+
+    @discardableResult
+    func check(force: Bool = false) async -> Bool {
+        guard !checking else { return false }
         checking = true
         defer { checking = false }
         errorMessage = nil
@@ -109,6 +163,7 @@ enum ParcelUpdateVersions {
             if let url = downloadedURL, !FileManager.default.fileExists(atPath: url.path) {
                 downloadedURL = nil
             }
+            return true
         } catch is CancellationError {
             // Leaving a screen must not be presented as an update failure.
         } catch {
@@ -116,6 +171,14 @@ enum ParcelUpdateVersions {
                 errorMessage = error.localizedDescription
             }
         }
+        return false
+    }
+
+    private static func validAsset(_ url: URL, tag: String) -> Bool {
+        url.scheme == "https" && url.host == "github.com" &&
+        url.user == nil && url.password == nil && (url.port == nil || url.port == 443) &&
+        url.query == nil && url.fragment == nil &&
+        url.path == "/O96u/ParcelHelper/releases/download/" + tag + "/ParcelHelper.ipa"
     }
 
     private static func parse(_ json: [String: Any]) -> ParcelUpdateRelease? {
@@ -125,16 +188,15 @@ enum ParcelUpdateVersions {
               let pageString = json["html_url"] as? String,
               let page = URL(string: pageString),
               page.scheme == "https", page.host == "github.com",
-              page.path.hasPrefix("/O96u/ParcelHelper/releases/tag/")
+              page.user == nil, page.password == nil, (page.port == nil || page.port == 443),
+              page.query == nil, page.fragment == nil,
+              page.path == "/O96u/ParcelHelper/releases/tag/" + tag
         else { return nil }
         let assets = json["assets"] as? [[String: Any]] ?? []
         let asset = assets.first { ($0["name"] as? String) == "ParcelHelper.ipa" }
         let candidate = (asset?["browser_download_url"] as? String).flatMap(URL.init(string:))
         let ipa: URL?
-        if let candidate,
-           candidate.scheme == "https", candidate.host == "github.com",
-           candidate.path.hasPrefix("/O96u/ParcelHelper/releases/download/"),
-           candidate.path.hasSuffix("/ParcelHelper.ipa") {
+        if let candidate, validAsset(candidate, tag: tag) {
             ipa = candidate
         } else { ipa = nil }
         let published = (json["published_at"] as? String)
@@ -270,6 +332,113 @@ struct ParcelUpdateShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+// Startup update dialog: a native SwiftUI material card instead of a
+// navigation sheet. Release notes scroll independently of the three actions.
+struct ParcelLaunchUpdateDialog: View {
+    let release: ParcelUpdateRelease
+    let onDismiss: () -> Void
+    @State private var opening = false
+    @State private var openFailed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
+    @AccessibilityFocusState private var titleFocused: Bool
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Color.black.opacity(0.32).ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("发现新版本 " + release.displayVersion)
+                                .font(.title3.weight(.semibold))
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityFocused($titleFocused)
+                            Text("当前版本 " + ParcelUpdateVersions.installedDisplay)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        ScrollView {
+                            Text(release.formattedNotes)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: min(240, max(100, geometry.size.height * 0.32)))
+                        .defaultScrollAnchor(.top)
+                        if openFailed {
+                            Text("无法打开 LCSign，请确认已安装支持 URL Scheme 的版本，或前往发布页下载。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        VStack(spacing: 9) {
+                            Button {
+                                guard !opening else { return }
+                                opening = true
+                                Task { @MainActor in
+                                    let opened = await ParcelUpdateCenter.shared.openLCSign(release)
+                                    opening = false
+                                    if opened { onDismiss() } else { openFailed = true }
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if opening { ProgressView().tint(.white) }
+                                    Text("用 LCSign 更新")
+                                }
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .foregroundStyle(.white)
+                                .background(Color.blue, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(opening)
+
+                            Button {
+                                openURL(release.page)
+                                onDismiss()
+                            } label: {
+                                secondaryAction("去发布页下载")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(opening)
+
+                            Button(action: onDismiss) {
+                                secondaryAction("稍后")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(opening)
+                        }
+                    }
+                    .padding(22)
+                    .frame(maxWidth: 390)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 32, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
+                    .frame(minHeight: geometry.size.height)
+                }
+                .scrollIndicators(.hidden)
+            }
+        }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { if !opening { onDismiss() } }
+        .onAppear { titleFocused = true }
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
+    }
+
+    private func secondaryAction(_ title: String) -> some View {
+        Text(title)
+            .font(.body.weight(.medium))
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(Color.primary.opacity(0.08), in: Capsule())
+    }
+}
+
 struct ParcelUpdatePage: View {
     @StateObject private var update = ParcelUpdateCenter.shared
     @AppStorage(ParcelUpdateCenter.autoCheckKey) private var autoCheck = true
@@ -331,11 +500,20 @@ struct ParcelUpdatePage: View {
                     }
                 }
                 Section {
+                    Button {
+                        Task {
+                            if !(await update.openLCSign(release)) {
+                                downloadError = "无法打开 LCSign。请确认已安装支持 URL Scheme 的版本，或使用下方下载与分享方式。"
+                            }
+                        }
+                    } label: {
+                        Label("用 LCSign 更新", systemImage: "arrow.down.app")
+                    }
                     if let cached = update.cachedFile(for: release) {
                         Button {
                             fileToShare = ParcelUpdateShareFile(url: cached)
                         } label: {
-                            Label("用 LCSign / 其他签名工具安装", systemImage: "square.and.arrow.up")
+                            Label("分享已下载的 IPA", systemImage: "square.and.arrow.up")
                         }
                     } else if release.ipa != nil {
                         Button {
@@ -372,7 +550,7 @@ struct ParcelUpdatePage: View {
                         Label("查看 GitHub Release", systemImage: "arrow.up.right.square")
                     }
                 } footer: {
-                    Text("IPA 是未签名构建。下载后使用系统分享面板选择 LCSign，签名后安装；不会绕过 iOS 安装限制。请保留原来的 Bundle ID 与签名配置，才能覆盖更新且保留数据。")
+                    Text("IPA 是未签名构建。LCSign 可直接接收下载链接，也可手动下载后分享给其他签名工具。仍须由你确认签名与安装；请保留原 Bundle ID 与签名配置以覆盖更新。")
                 }
             } else {
                 Section {
@@ -387,7 +565,7 @@ struct ParcelUpdatePage: View {
         .sheet(item: $fileToShare) { file in
             ParcelUpdateShareSheet(url: file.url)
         }
-        .alert("下载失败", isPresented: Binding(
+        .alert("更新操作失败", isPresented: Binding(
             get: { downloadError != nil },
             set: { if !$0 { downloadError = nil } }
         )) {
