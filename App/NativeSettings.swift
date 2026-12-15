@@ -1110,7 +1110,7 @@ struct HomeWidgetSettingsPage: View {
             }
             Section("共享数据与签名") {
                 LabeledContent("App Groups",
-                               value: HomeWidgetSharedStore.isAvailable
+                               value: HomeWidgetSharedStore.activeGroup != nil
                                     ? "当前签名可访问" : "当前签名未配置")
                 LabeledContent("构建共享组") {
                     Text(HomeWidgetSharedStore.configuredGroup.isEmpty
@@ -1123,7 +1123,11 @@ struct HomeWidgetSettingsPage: View {
                     .font(.caption)
                 LabeledContent("实际可访问共享组", value: HomeWidgetSharedStore.activeGroup ?? "未授权")
                     .font(.caption)
-                Text("优先使用构建共享组，失败时尝试由当前 Bundle ID 派生的 group.<Bundle ID>。主 App 与 Widget 仍须拥有同一组的真实签名权限；本页仅验证主 App 的访问权限。")
+                LabeledContent("Keychain Sharing", value: HomeWidgetSharedStore.keychainReadable ? "已读到快照" : (HomeWidgetSharedStore.keychainGroup == nil ? "不可用" : "候选组可尝试"))
+                if let keychain = HomeWidgetSharedStore.keychainGroup {
+                    LabeledContent("钥匙串共享组", value: keychain).font(.caption)
+                }
+                Text("使用合法 App Group 和获授权的 Keychain 共享组发布包裹快照。两端需至少有一个共同通道；本页仅验证主 App，仍需桌面组件真机验证。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Link(destination: URL(string: "https://github.com/O96u/ParcelHelper/actions/workflows/build-ipa.yml")!) {
@@ -1131,7 +1135,7 @@ struct HomeWidgetSettingsPage: View {
                         .font(.subheadline)
                 }
                 if !HomeWidgetSharedStore.isAvailable {
-                    Label("共享组不可访问，请检查主 App 与 Widget 签名。",
+                    Label("未找到可用共享通道，请检查主 App 与 Widget 签名。",
                           systemImage: "exclamationmark.shield")
                         .font(.footnote).foregroundStyle(.orange)
                 } else if HomeWidgetSharedStore.canReadSnapshot {
@@ -1150,7 +1154,7 @@ struct HomeWidgetSettingsPage: View {
                             ? "主 App 已读到共享快照，请回到桌面验证 Widget 是否能读取"
                             : (HomeWidgetSharedStore.isAvailable
                                ? "未读到共享快照，请检查存储写入情况"
-                               : "当前签名无共享组权限，请先修复签名")
+                               : "当前签名没有可用共享通道，请检查签名")
                     }
                 }
                 if let writeStatus {
@@ -1179,6 +1183,17 @@ struct HomeWidgetSettingsPage: View {
 
 struct RefreshSettingsPage: View {
     @AppStorage("native.refresh.app") private var appMin = 15
+    @AppStorage("native.bg.refresh.enabled") private var backgroundEnabled = true
+    @AppStorage("native.bg.refresh.registration") private var registration = "尚未检查"
+    @AppStorage("native.bg.refresh.scheduleStatus") private var scheduleStatus = "尚未申请"
+    @AppStorage("native.bg.refresh.nextScheduledAt") private var nextScheduled = 0.0
+    @AppStorage("native.bg.refresh.lastStarted") private var lastStarted = 0.0
+    @AppStorage("native.bg.refresh.lastFinished") private var lastFinished = 0.0
+    @AppStorage("native.bg.refresh.lastResult") private var lastResult = "尚未运行"
+
+    private func dateLabel(_ value: Double) -> String {
+        value > 0 ? Date(timeIntervalSince1970: value).formatted(date: .abbreviated, time: .shortened) : "无"
+    }
 
     var body: some View {
         Form {
@@ -1188,11 +1203,30 @@ struct RefreshSettingsPage: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("后台智能刷新") {
-                Text("后台由 iOS 调度：小米、丰巢及已启用的运单查询服务可尝试运行，即使当前没有包裹也可发现新件。网页登录只在前台执行；低电量、系统限制和强制关闭 App 均可能暂停后台刷新。")
+                Toggle("允许后台刷新", isOn: $backgroundEnabled)
+                Text("后台由 iOS 调度：小米、丰巢及已启用的运单查询服务可尝试运行，即使当前没有包裹也可发现新件。菜鸟与拼多多依赖 WebKit 会话，暂保留前台查询。低电量、系统限制和强制关闭 App 均可能暂停后台刷新。")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("后台诊断") {
+                LabeledContent("任务注册", value: registration)
+                LabeledContent("任务标识", value: ParcelBackgroundRefresh.identifier).font(.caption)
+                LabeledContent("系统后台刷新", value: UIApplication.shared.backgroundRefreshStatus == .available ? "可用" : "不可用")
+                LabeledContent("低电量模式", value: ProcessInfo.processInfo.isLowPowerModeEnabled ? "开启" : "关闭")
+                LabeledContent("申请状态", value: scheduleStatus)
+                LabeledContent("最早申请时间", value: dateLabel(nextScheduled))
+                LabeledContent("最近开始", value: dateLabel(lastStarted))
+                LabeledContent("最近结束", value: dateLabel(lastFinished))
+                LabeledContent("最近结果", value: lastResult)
+                Button("重新申请后台刷新") { ParcelBackgroundRefresh.scheduleNext() }
+                    .disabled(!backgroundEnabled)
+                Text("最早申请时间不是系统承诺的执行时间。").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("刷新频率")
+        .onChange(of: backgroundEnabled) { _, enabled in
+            if enabled { ParcelBackgroundRefresh.scheduleNext() }
+            else { ParcelBackgroundRefresh.cancelScheduled() }
+        }
         .onChange(of: appMin) { _, _ in
             ParcelBackgroundRefresh.scheduleNext()
             ParcelStore.shared.persist()

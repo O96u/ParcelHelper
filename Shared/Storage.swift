@@ -9,6 +9,11 @@ import WidgetKit
     // Keep JSON encoding and filesystem writes off the scrolling/UI thread.
     // A serial queue preserves save ordering (new snapshots always win).
     private let persistenceQueue = DispatchQueue(label: "ParcelHelper.snapshot.write", qos: .utility)
+    private final class PersistenceStatus {
+        // Accessed exclusively on persistenceQueue.
+        var succeeded = true
+    }
+    private let persistenceStatus = PersistenceStatus()
     private static let ignoredAutoStationsKey = "native.stations.ignoredAutoNames.v1"
     private var localURL: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("parcelhelper-snapshot.json") }
 
@@ -188,6 +193,7 @@ import WidgetKit
         let current = snapshot
         let widgetSnapshot = homeWidgetSnapshot()
         let destination = url
+        let status = persistenceStatus
         persistenceQueue.async {
             do {
                 let data = try JSONEncoder().encode(current)
@@ -196,6 +202,7 @@ import WidgetKit
                     try old.write(to: destination.appendingPathExtension("backup"), options: .atomic)
                 }
                 try data.write(to: destination, options: .atomic)
+                status.succeeded = true
                 let published = HomeWidgetSharedStore.writeWithChange(widgetSnapshot)
                 if published.saved {
                     HomeWidgetSharedStore.clearPicked(widgetOps)
@@ -204,6 +211,7 @@ import WidgetKit
                     }
                 }
             } catch {
+                status.succeeded = false
                 print("ParcelStore save failed: \(error)")
             }
         }
@@ -212,9 +220,11 @@ import WidgetKit
         Task { await LiveActivityCoordinator.update(with: enabled ? rows : []) }
     }
     // Await queued atomic saves before reporting a background task completed.
-    func flushPersistence() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            persistenceQueue.async { continuation.resume() }
+    @discardableResult
+    func flushPersistence() async -> Bool {
+        let status = persistenceStatus
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            persistenceQueue.async { continuation.resume(returning: status.succeeded) }
         }
     }
 

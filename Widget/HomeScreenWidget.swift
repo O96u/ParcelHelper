@@ -56,7 +56,7 @@ struct MarkParcelPickedIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         guard HomeWidgetSharedStore.requestPickup(parcelID) else {
             throw NSError(domain: "ParcelHelperWidget", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "小组件没有可用的共享 App Group"])
+                          userInfo: [NSLocalizedDescriptionKey: "小组件没有可用的授权共享通道或该包裹已不在待取列表"])
         }
         WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetSharedStore.kind)
         return .result()

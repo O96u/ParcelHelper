@@ -1,6 +1,18 @@
 name: PR Swift Build
 
 on:
+  # Direct main commits receive unsigned validation only; never publish IPA.
+  push:
+    branches: [main]
+    paths:
+      - "App/**"
+      - "Shared/**"
+      - "Tests/**"
+      - "scripts/**"
+      - "Widget/**"
+      - "Resources/**"
+      - "ParcelHelper.xcodeproj/**"
+      - ".github/workflows/pr-validation.yml"
   pull_request:
     branches: [main]
     paths:

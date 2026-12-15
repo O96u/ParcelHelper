@@ -6,7 +6,7 @@
 	<string>包裹助手</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.muxui.ParcelHelper.refresh</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
@@ -29,6 +29,8 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>ParcelHelperWidgetKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)com.muxui.ParcelHelper.widgetdata</string>
 	<key>ParcelHelperWidgetGroup</key>
 	<string>$(PH_WIDGET_GROUP)</string>
 	<key>CFBundleShortVersionString</key>

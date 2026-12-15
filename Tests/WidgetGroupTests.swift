@@ -20,6 +20,11 @@ import Foundation
         precondition(RefreshPolicy.shouldReloadTimestamp(previous: .distantPast, current: now))
         precondition(RefreshPolicy.shouldReloadTimestamp(previous: now.addingTimeInterval(-1800), current: now))
         precondition(!RefreshPolicy.shouldReloadTimestamp(previous: now, current: now))
-        print("PASS: widget group candidates, refresh intervals and timestamp policy")
+        precondition(HomeWidgetSharedStore.keychainCandidates(configured: "TEAM.com.muxui.ParcelHelper.widgetdata", prefix: "TEAM", bundleID: "com.example.app.widget", isWidget: true) == ["TEAM.com.muxui.ParcelHelper.widgetdata", "TEAM.com.example.app.widgetdata"])
+        precondition(HomeWidgetSharedStore.keychainCandidates(configured: "$(AppIdentifierPrefix)com.muxui.ParcelHelper.widgetdata", prefix: "", bundleID: "com.example.app", isWidget: false).isEmpty)
+        precondition(RefreshPolicy.backgroundDelay(hasPending: false, hasActive: true, nearArrival: true, preferredMinutes: 15) == 1800)
+        precondition(RefreshPolicy.backgroundDelay(hasPending: false, hasActive: false, discoveringNew: true, preferredMinutes: 15) == 21600)
+        precondition(RefreshPolicy.backgroundDelay(hasPending: true, hasActive: true, lowPower: true, preferredMinutes: 15) == 21600)
+        print("PASS: widget shared group candidates, adaptive intervals and timestamp policy")
     }
 }

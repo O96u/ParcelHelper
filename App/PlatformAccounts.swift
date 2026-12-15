@@ -1063,12 +1063,12 @@ struct PlatformWebLogin: UIViewRepresentable {
         }
 
         private func scheduleVerification() {
-            guard !completed else { return }
+            guard attached, !completed else { return }
             verification?.cancel()
             verification = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: 850_000_000) }
                 catch { return }
-                guard let self, !Task.isCancelled, !self.completed else { return }
+                guard let self, self.attached, !Task.isCancelled, !self.completed else { return }
                 let ok: Bool
                 if let accountID = self.accountID {
                     ok = await ParcelAccounts.hasSession(self.platformID, accountID: accountID)
@@ -1079,7 +1079,7 @@ struct PlatformWebLogin: UIViewRepresentable {
                 } else {
                     ok = false
                 }
-                guard ok, !Task.isCancelled, !self.completed else { return }
+                guard ok, self.attached, !Task.isCancelled, !self.completed else { return }
                 if self.platformID == "jd" && !self.jdOrderPageLoaded { return }
                 self.completed = true
                 self.onAuthenticated()
@@ -1089,7 +1089,9 @@ struct PlatformWebLogin: UIViewRepresentable {
         // Only a user-triggered action may save a visible first-party QR.
         // Do not change platform flags, intercept verification or exchange tickets.
         private static func isPddQRPage(_ url: URL?) -> Bool {
-            url?.scheme == "https" && url?.host == "m.pinduoduo.net" && url?.path == "/login.html"
+            url?.scheme == "https" && url?.host == "m.pinduoduo.net" &&
+            url?.path == "/login.html" && url?.user == nil && url?.password == nil &&
+            (url?.port == nil || url?.port == 443)
         }
 
         @MainActor
@@ -1142,7 +1144,7 @@ struct PlatformWebLogin: UIViewRepresentable {
                     format.opaque = true
                     let padded = UIGraphicsImageRenderer(size: size, format: format).image { context in
                         UIColor.white.setFill()
-                        context.fill(CGRect(origin: .zero, size: size))
+                        context.cgContext.fill(CGRect(origin: .zero, size: size))
                         image.draw(in: CGRect(x: (size.width - image.size.width) / 2,
                                               y: (size.height - image.size.height) / 2,
                                               width: image.size.width, height: image.size.height))

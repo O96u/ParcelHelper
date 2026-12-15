@@ -237,15 +237,30 @@ private final class ParcelBGTaskCompletion {
 }
 
 @MainActor enum ParcelBackgroundRefresh {
-    private static let identifier = "com.muxui.ParcelHelper.refresh"
+    nonisolated static var identifier: String {
+        let ids = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+        return ids.first { $0.hasSuffix(".refresh") } ?? ""
+    }
+    private static let enabledKey = "native.bg.refresh.enabled"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+    static func cancelScheduled() {
+        if !identifier.isEmpty { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
+        UserDefaults.standard.removeObject(forKey: nextScheduledKey)
+        UserDefaults.standard.set("用户已关闭后台刷新", forKey: "native.bg.refresh.scheduleStatus")
+    }
     private static let nextScheduledKey = "native.bg.refresh.nextScheduledAt"
     private static let parcelCursorKey = "native.bg.refresh.trackingCursor"
     private static var scheduling = false
     private static var running = false
 
     nonisolated static func register() {
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: "com.muxui.ParcelHelper.refresh",
+        let id = identifier
+        guard !id.isEmpty, !id.contains("$(") else {
+            UserDefaults.standard.set("缺少有效的任务标识", forKey: "native.bg.refresh.registration")
+            return
+        }
+        let registered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: id,
             using: nil
         ) { task in
             guard let refresh = task as? BGAppRefreshTask else {
@@ -254,9 +269,20 @@ private final class ParcelBGTaskCompletion {
             }
             Task { @MainActor in handle(refresh) }
         }
+        UserDefaults.standard.set(registered ? "已注册" : "注册失败", forKey: "native.bg.refresh.registration")
     }
 
     static func scheduleNext() {
+        guard enabled else { cancelScheduled(); return }
+        guard !identifier.isEmpty, !identifier.contains("$("),
+              UserDefaults.standard.string(forKey: "native.bg.refresh.registration") == "已注册" else {
+            UserDefaults.standard.set("后台任务未注册，请检查签名和 Info.plist", forKey: "native.bg.refresh.scheduleStatus")
+            return
+        }
+        guard UIApplication.shared.backgroundRefreshStatus == .available else {
+            UserDefaults.standard.set("系统后台 App 刷新不可用", forKey: "native.bg.refresh.scheduleStatus")
+            return
+        }
         guard !scheduling else { return }
         scheduling = true
         let parcels = ParcelStore.shared.snapshot.parcels.filter {
@@ -264,7 +290,12 @@ private final class ParcelBGTaskCompletion {
         }
         let interval = RefreshPolicy.backgroundDelay(
             hasPending: parcels.contains(where: { $0.isPending }),
-            hasActive: !parcels.isEmpty
+            hasActive: !parcels.isEmpty,
+            discoveringNew: NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains { NativeFengchao.hasSession(for: $0.id) },
+            nearArrival: parcels.contains { parcel in
+                ["派送中", "正在派送", "即将送达", "到达驿站"].contains { parcel.currentTrackingText.contains($0) }
+            },
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
         // The app may reopen repeatedly while a background request is queued.
         // Cancelling and rescheduling on every activation pushes its earliest
@@ -273,15 +304,24 @@ private final class ParcelBGTaskCompletion {
         BGTaskScheduler.shared.getPendingTaskRequests { requests in
             Task { @MainActor in
                 defer { scheduling = false }
+                guard enabled else { cancelScheduled(); return }
                 if let existing = requests.first(where: { $0.identifier == identifier }),
-                   (existing.earliestBeginDate ?? .distantPast) <= earliest { return }
+                   (existing.earliestBeginDate ?? .distantPast) <= earliest {
+                    UserDefaults.standard.set(existing.earliestBeginDate?.timeIntervalSince1970 ?? 0, forKey: nextScheduledKey)
+                    UserDefaults.standard.set("系统已有待执行申请", forKey: "native.bg.refresh.scheduleStatus")
+                    return
+                }
                 let request = BGAppRefreshTaskRequest(identifier: identifier)
                 request.earliestBeginDate = earliest
                 do {
                     BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
                     try BGTaskScheduler.shared.submit(request)
+                    UserDefaults.standard.set(earliest.timeIntervalSince1970, forKey: nextScheduledKey)
+                    UserDefaults.standard.set("已提交申请（不是实际运行时间）", forKey: "native.bg.refresh.scheduleStatus")
                     ParcelRunLog.record("后台刷新", "已向系统申请后台刷新")
                 } catch {
+                    UserDefaults.standard.removeObject(forKey: nextScheduledKey)
+                    UserDefaults.standard.set("申请失败：系统错误 \((error as NSError).code)", forKey: "native.bg.refresh.scheduleStatus")
                     ParcelRunLog.record("后台刷新", "系统未接受后台刷新申请")
                 }
             }
@@ -291,21 +331,30 @@ private final class ParcelBGTaskCompletion {
     private static func handle(_ task: BGAppRefreshTask) {
         // The previous request is now executing; schedule its successor.
         UserDefaults.standard.removeObject(forKey: nextScheduledKey)
+        guard enabled else { cancelScheduled(); task.setTaskCompleted(success: true); return }
         scheduleNext()
         guard !running else { task.setTaskCompleted(success: false); return }
         running = true
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.refresh.lastStarted")
+        UserDefaults.standard.set("执行中", forKey: "native.bg.refresh.lastResult")
         let completion = ParcelBGTaskCompletion()
         ParcelRunLog.record("后台刷新", "系统已启动后台任务")
         var watchdog: Task<Void, Never>?
         let work = Task { @MainActor in
             defer { running = false; watchdog?.cancel() }
             let succeeded = await refreshEligibleAccounts()
+            var persisted = false
             if !Task.isCancelled {
                 ParcelStore.shared.persist()
-                await ParcelStore.shared.flushPersistence()
+                persisted = await ParcelStore.shared.flushPersistence()
             }
-            ParcelRunLog.record("后台刷新", succeeded && !Task.isCancelled ? "后台任务结束" : "后台任务失败或中断")
-            completion.finish(task, success: succeeded && !Task.isCancelled)
+            let success = succeeded && persisted && !Task.isCancelled
+            if !Task.isCancelled {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.refresh.lastFinished")
+                if !persisted { UserDefaults.standard.set("本地保存失败", forKey: "native.bg.refresh.lastResult") }
+            }
+            ParcelRunLog.record("后台刷新", success ? "后台任务结束" : "后台任务失败或中断")
+            completion.finish(task, success: success)
         }
         // A soft execution budget independent of the system's hard expiry.
         // URLSession cancellation is cooperative; NativeParcelSync checks
@@ -315,6 +364,8 @@ private final class ParcelBGTaskCompletion {
                 try await Task.sleep(nanoseconds: 19_000_000_000)
                 guard !Task.isCancelled else { return }
                 work.cancel()
+                UserDefaults.standard.set("达到执行时间预算，已取消", forKey: "native.bg.refresh.lastResult")
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.refresh.lastFinished")
                 completion.finish(task, success: false)
             } catch { }
         }
@@ -322,6 +373,8 @@ private final class ParcelBGTaskCompletion {
         task.expirationHandler = {
             work.cancel()
             timer.cancel()
+            UserDefaults.standard.set("系统提前结束后台任务", forKey: "native.bg.refresh.lastResult")
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.refresh.lastFinished")
             completion.finish(task, success: false)
         }
     }
@@ -370,6 +423,7 @@ private final class ParcelBGTaskCompletion {
 
     private static func refreshEligibleAccounts() async -> Bool {
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            UserDefaults.standard.set("低电量模式，跳过查询", forKey: "native.bg.refresh.lastResult")
             ParcelRunLog.record("后台刷新", "低电量模式，跳过查询")
             return true
         }
@@ -392,6 +446,7 @@ private final class ParcelBGTaskCompletion {
             jobs.append(("waybill", nil))
         }
         guard !jobs.isEmpty else {
+            UserDefaults.standard.set("无到期任务，正常跳过", forKey: "native.bg.refresh.lastResult")
             ParcelRunLog.record("后台刷新", "没有到期的可查询任务")
             return true
         }
@@ -400,7 +455,7 @@ private final class ParcelBGTaskCompletion {
         let rotated = Array(jobs.dropFirst(cursor)) + Array(jobs.prefix(cursor))
         var attempted = 0, succeeded = 0, failed = 0
         for job in rotated.prefix(2) {
-            guard !Task.isCancelled, Date() < deadline else { break }
+            guard enabled, !Task.isCancelled, Date() < deadline else { break }
             attempted += 1
             UserDefaults.standard.set((cursor + attempted) % jobs.count, forKey: key)
             if job.platform == "waybill" {
@@ -414,7 +469,9 @@ private final class ParcelBGTaskCompletion {
                 } catch { failed += 1 }
             }
         }
-        ParcelRunLog.record("后台刷新", "实际成功 \(succeeded) 项，失败 \(failed) 项，跳过 \(attempted - succeeded - failed) 项")
+        let summary = "成功 \(succeeded) 项，失败 \(failed) 项，跳过 \(attempted - succeeded - failed) 项"
+        if !Task.isCancelled { UserDefaults.standard.set(summary, forKey: "native.bg.refresh.lastResult") }
+        ParcelRunLog.record("后台刷新", summary)
         return !Task.isCancelled && failed == 0
     }
 }
