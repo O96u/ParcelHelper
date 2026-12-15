@@ -144,9 +144,6 @@ jobs:
           elif [[ -n "${REPOSITORY_WIDGET_GROUP:-}" ]]; then
             group="$REPOSITORY_WIDGET_GROUP"
             echo '- **App Group 来源**: 仓库变量或 Secret PH_WIDGET_GROUP' >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$IS_PRERELEASE" == "true" ]]; then
-            echo "::error::请在仓库 Settings → Secrets and variables → Actions → Variables 配置 PH_WIDGET_GROUP（Variables 或 Secrets），或填写本次 widget_group。"
-            exit 1
           else
             group="group.com.muxui.ParcelHelper"
             echo "::warning::使用示例 App Group；第三方证书的描述文件未包含该组时，小组件无法跨进程共享数据。"

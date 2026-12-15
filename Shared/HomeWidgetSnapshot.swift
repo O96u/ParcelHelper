@@ -48,23 +48,49 @@ enum HomeWidgetSharedStore {
     static let kind = "ParcelHelperHome"
     private static let filename = "parcelhelper-widget.json"
 
-    // This ID must be present in both signed targets' App Groups entitlements.
-    // iOS does not provide the SecTask entitlement-inspection API to apps.
-    // Fail clearly instead of guessing another app's authorized group.
     static var configuredGroup: String {
         Bundle.main.object(forInfoDictionaryKey: "ParcelHelperWidgetGroup") as? String ?? ""
     }
 
-    private static var groupURL: URL? {
-        let group = configuredGroup
-        guard group.hasPrefix("group."), !group.contains("$(") else { return nil }
-        return FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: group)
+    // A re-signed app and its embedded Widget normally share the containing
+    // bundle identifier. Only consider our configured or derived group;
+    // containerURL must independently authorize each signed process.
+    static func groupCandidates(configured: String, bundleID: String,
+                                isWidget: Bool) -> [String] {
+        let suffix = ".widget"
+        let appID: String
+        if isWidget {
+            appID = bundleID.hasSuffix(suffix)
+                ? String(bundleID.dropLast(suffix.count)) : ""
+        } else {
+            appID = bundleID
+        }
+        var seen = Set<String>()
+        return [configured, appID.isEmpty ? "" : "group." + appID].filter {
+            $0.range(of: #"^group\.[A-Za-z0-9][A-Za-z0-9.-]*$"#,
+                     options: .regularExpression) != nil &&
+            !$0.contains("..") && !$0.hasSuffix(".") && seen.insert($0).inserted
+        }
     }
 
-    static var activeGroup: String? {
-        groupURL == nil ? nil : configuredGroup
+    private static var activeContainer: (id: String, url: URL)? {
+        let candidates = groupCandidates(configured: configuredGroup,
+                                         bundleID: Bundle.main.bundleIdentifier ?? "",
+                                         isWidget: Bundle.main.bundleURL.pathExtension == "appex")
+        #if os(iOS) || os(macOS)
+        for group in candidates {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group),
+               FileManager.default.fileExists(atPath: url.path) {
+                return (group, url)
+            }
+        }
+        #endif
+        return nil
     }
+
+    private static var groupURL: URL? { activeContainer?.url }
+
+    static var activeGroup: String? { activeContainer?.id }
 
     static var isAvailable: Bool { groupURL != nil }
 

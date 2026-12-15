@@ -17,9 +17,15 @@ ParcelHelper 现已包含两种不同的 WidgetKit 内容：
 
 不要直接复制别人证书详情中的 Group 名称。Group ID 必须属于自己有效的描述文件；第三方签名不保证 App Group 数据共享可用。
 
+## Bundle ID 自动适配
+
+主 App 和以 `.widget` 结尾的 Widget 扩展优先检查原构建组，其次检查 `group.<实际主 App Bundle ID>`。只使用系统返回的合法共享容器，不扫描其他应用、也不导入沙盒扩展 Token。两份签名必须允许同一个组；若两边选择了不同组，仍应在签名时明确配置相同的组。App 内诊断只能证明主 App 可访问，实际 Widget 需真机确认。
+
+手动构建未指定组时使用示例组；可直接下载通用 IPA，若签名器不能提供上述共享组，仍需指定实际获授权的组。
+
 ## 自己的 App Group：最简步骤
 
-要使用桌面小组件，**需要在 GitHub 手动构建时输入自己证书允许的 App Groups**。成功签名的小组件不必使用仓库示例组。
+如果通用 IPA 无法匹配签名组，可在 GitHub 手动构建时输入自己证书允许的 App Groups。成功签名的小组件不必使用仓库示例组。
 
 图文教程（含截图）：[置顶 Issue #2](https://github.com/O96u/ParcelHelper/issues/2) · 图源 [docs/guide/widget-self-sign](https://github.com/O96u/ParcelHelper/tree/main/docs/guide/widget-self-sign)
 
@@ -36,7 +42,7 @@ Xcode 工程中的 `PH_WIDGET_GROUP` 默认是示例值 `group.com.muxui.ParcelH
 
 GitHub Actions 构建未签名 IPA 时指定 Group ID：
 
-- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**，必填 `widget_group`（`group.xxx`）。产出为 Pre-release，仅供下载对应 IPA，不替换 Latest。
+- **手动预发布（推荐自用签名）：** **Actions → Build ParcelHelper IPA → Run workflow**，可选 `widget_group`（`group.xxx`）。产出为 Pre-release，仅供下载对应 IPA，不替换 Latest。
 - **正式版标签发版：** 维护者推送 `v1.2.x` 标签；可选用仓库变量 **`PH_WIDGET_GROUP`**（Settings → Actions → Variables）作为正式构建默认值。未配置时使用示例 `group.com.muxui.ParcelHelper` 并给出警告。
 
 构建过程会检查**主 App 和 Widget 两份 Info.plist 的共享组值是否一致**。但构建是未签名的，此检查不代表设备安装时已有实际权限。

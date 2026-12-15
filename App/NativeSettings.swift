@@ -1119,7 +1119,11 @@ struct HomeWidgetSettingsPage: View {
                         .textSelection(.enabled)
                         .multilineTextAlignment(.trailing)
                 }
-                Text("自签小组件须使用证书允许的 App Group，并为主 App 和 Widget 配置相同的共享组。")
+                LabeledContent("当前 Bundle ID", value: Bundle.main.bundleIdentifier ?? "未知")
+                    .font(.caption)
+                LabeledContent("实际可访问共享组", value: HomeWidgetSharedStore.activeGroup ?? "未授权")
+                    .font(.caption)
+                Text("优先使用构建共享组，失败时尝试由当前 Bundle ID 派生的 group.<Bundle ID>。主 App 与 Widget 仍须拥有同一组的真实签名权限；本页仅验证主 App 的访问权限。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Link(destination: URL(string: "https://github.com/O96u/ParcelHelper/actions/workflows/build-ipa.yml")!) {
@@ -1143,7 +1147,7 @@ struct HomeWidgetSettingsPage: View {
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(800))
                         writeStatus = HomeWidgetSharedStore.canReadSnapshot
-                            ? "共享快照写入成功，请回到桌面等待 WidgetKit 刷新"
+                            ? "主 App 已读到共享快照，请回到桌面验证 Widget 是否能读取"
                             : (HomeWidgetSharedStore.isAvailable
                                ? "未读到共享快照，请检查存储写入情况"
                                : "当前签名无共享组权限，请先修复签名")
