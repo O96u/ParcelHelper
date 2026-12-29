@@ -1023,7 +1023,7 @@ struct ParcelDetail: View {
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])
                 }) else {return}
                 let previous = current
-                TrackMerge.apply(to: &current, nodes: latest.nodes, summary: latest.latest)
+                TrackMerge.apply(to: &current, nodes: latest.nodes, summary: latest.latest, summaryStatus: latest.summaryStatus)
                 if !latest.company.isEmpty {current.trackCompany=latest.company}
                 if !latest.shipperCode.isEmpty {current.shipperCode=latest.shipperCode}
                 if !latest.isCached { current.trackUpdatedAt=Date().timeIntervalSince1970*1000 }

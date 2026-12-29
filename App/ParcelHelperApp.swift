@@ -418,7 +418,7 @@ private final class ParcelBGTaskCompletion {
                 ($0.linkedAccounts ?? []) == (candidate.linkedAccounts ?? [])
             }) else { return nil }
             let previous = current
-            TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest)
+            TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
             if !found.company.isEmpty { current.trackCompany = found.company }
             if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
             if !found.isCached { current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000 }

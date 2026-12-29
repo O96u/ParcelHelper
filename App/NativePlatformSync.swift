@@ -31,6 +31,7 @@ struct NativeSyncParcel: Sendable {
     var code: String = ""
     var station: String = ""
     var latest: String = ""
+    var summaryStatus: TrackingStatus? = nil
     var tracks: [TrackNode] = []
     var arrived: Bool = false
     var eta: String = ""
@@ -343,15 +344,14 @@ enum SyncJSON {
                     // record for the same mail number. Keep that record
                     // eligible for a Cainiao status recheck.
                     return (source == "cainiao" || source == "taobao") && belongs &&
-                        !parcel.isDone && !parcel.isSigned &&
+                        (parcel.isPending || parcel.isTransit) &&
                         SyncJSON.isMail(mail) && !seen.contains(mail.uppercased())
-                }.sorted {
-                    if ($0.source == "cainiao") != ($1.source == "cainiao") {
-                        return $0.source == "cainiao"
-                    }
-                    return $0.createdAt > $1.createdAt
-                }
-                for parcel in candidates.prefix(3) {
+                }.sorted { $0.uuid < $1.uuid }
+                let cursorKey = "native.cainiao.missingTrackCursor." + selected
+                let cursor = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(1, candidates.count)
+                let batch = (candidates.dropFirst(cursor) + candidates.prefix(cursor)).prefix(3)
+                for parcel in batch {
+                    try Task.checkCancellation()
                     guard let mail = parcel.mailNo,
                           let detail = await cainiaoTrack(mail, accountID: selected),
                           !detail.nodes.isEmpty || !detail.status.isEmpty else { continue }
@@ -360,10 +360,13 @@ enum SyncJSON {
                     updated.mailNo = mail
                     updated.company = detail.company
                     updated.tracks = detail.nodes
+                    updated.summaryStatus = detail.summaryStatus
                     updated.latest = detail.status.isEmpty ?
                         (detail.nodes.first?.text ?? "") : detail.status
                     rows.append(updated)
                 }
+                try Task.checkCancellation()
+                UserDefaults.standard.set((cursor + batch.count) % max(1, candidates.count), forKey: cursorKey)
                 incoming = rows
             }
             else if id == "fengchao" { incoming = try await NativeFengchao.packages(accountID: selected) }
@@ -511,10 +514,13 @@ enum SyncJSON {
             else { continue }
             // Latest provider state takes precedence over old route events.
             let currentStatus = row.latest.isEmpty ? (row.tracks.first?.text ?? "") : row.latest
-            let newestTrack = TrackMerge.latest(row.tracks)?.text ?? ""
+            let newestNode = TrackMerge.latest(row.tracks)
+            let newestTrack = newestNode?.text ?? ""
+            let trackingStatus = Parcel.trackingStatus(newestNode?.text ?? currentStatus,
+                                                       reported: newestNode?.status, summary: row.summaryStatus)
             let trackKind = arrivalKind(newestTrack)
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
-            let wasArrived = row.arrived || !code.isEmpty || kind == "arrived"
+            let wasArrived = row.arrived || !code.isEmpty || kind == "arrived" || trackingStatus == .pending
             let closure = ["已取消", "退款成功", "已关闭", "退货成功"].first {
                 row.latest.contains($0) || row.orderStatus.contains($0)
             }
@@ -551,20 +557,10 @@ enum SyncJSON {
                                  "已取件", "Accomplish", "Completed"].contains {
                 row.orderStatus.localizedCaseInsensitiveContains($0)
             } || (row.orderStatus.contains("已签收") && !wasArrived)
-            let stationTerms = ["驿站签收", "驿站代签收", "代为签收",
-                                "网点签收", "快递柜签收", "暂存签收",
-                                "包裹已到站", "待取件"]
-            let receiptTerms = ["已签收", "签收成功", "已妥投",
-                                "收件人签收", "本人签收", "已从代收点取出"]
-            let finishedDelivery = [TrackMerge.latest(row.tracks)?.text ?? row.latest].contains { event in
-                Parcel.confirmsRecipientPickup(event) ||
-                Parcel.confirmsFinalDelivery(event) ||
-                (!Parcel.isStationArrival(event) && !stationTerms.contains(where: event.contains) &&
-                 receiptTerms.contains(where: event.contains))
-            }
+            let finishedDelivery = trackingStatus == .picked || trackingStatus == .signed || trackingStatus == .delivered
             if previous == nil && (kind == "picked" || finishedOrder || finishedDelivery ||
                                   Parcel.confirmsPersonalSignature(currentStatus) ||
-                                  Parcel.isReturn(currentStatus) || Parcel.isReturn(newestTrack)) {
+                                  trackingStatus == .returned || Parcel.isReturn(currentStatus) || Parcel.isReturn(newestTrack)) {
                 historicalSkipped += 1
                 continue
             }
@@ -616,7 +612,7 @@ enum SyncJSON {
                 p.codes = Array(p.codes.prefix(3))
             }
             if shouldStoreCode && p.code.isEmpty { p.code = code }
-            TrackMerge.apply(to: &p, nodes: row.tracks, summary: row.latest)
+            TrackMerge.apply(to: &p, nodes: row.tracks, summary: row.latest, summaryStatus: row.summaryStatus)
             if !row.tracks.isEmpty || verifiedOrderProgress {
                 p.trackUpdatedAt = Date().timeIntervalSince1970 * 1000
             }
@@ -625,7 +621,8 @@ enum SyncJSON {
             if !p.pickedByUser {
                 if p.latestPickupConfirmed {
                     p.status = 2
-                    if p.pickedAt == nil, let node = TrackMerge.ordered(p.trackNodes).first,
+                    if p.pickedAt == nil, let node = TrackMerge.latest(p.trackNodes),
+                       Parcel.trackingStatus(node.text, reported: node.status) == .picked,
                        let date = TrackMerge.date(node.time) { p.pickedAt = date.timeIntervalSince1970 * 1000 }
                 } else if !p.isDone && !p.isSigned && wasArrived && p.arrivedAt == nil {
                     p.arrivedAt = Date().timeIntervalSince1970 * 1000
@@ -960,10 +957,10 @@ enum SyncJSON {
             let known = Set(ParcelAccounts.accounts(for: "pdd").map(\.id))
             let candidates = accountIDs.isEmpty ? [ParcelAccounts.activeID(for: "pdd")] : accountIDs.filter { known.contains($0) }
             for id in candidates.prefix(3) {
-                if let detail = try? await pddTrack(mail, accountID: id), !detail.1.isEmpty {
-                    return NativeTrackLookup(mailNo: mail, company: detail.0,
-                        shipperCode: "", latest: detail.1.first?.text ?? "",
-                        nodes: detail.1, provider: "拼多多")
+                if let detail = try? await pddTrack(mail, accountID: id), !detail.nodes.isEmpty || detail.status != nil {
+                    return NativeTrackLookup(mailNo: mail, company: detail.company,
+                        shipperCode: "", latest: detail.latest,
+                        nodes: detail.nodes, summaryStatus: detail.status, provider: "拼多多")
                 }
             }
         }
@@ -982,7 +979,7 @@ enum SyncJSON {
                         shipperCode: "",
                         latest: detail.status.isEmpty ?
                             (detail.nodes.first?.text ?? "") : detail.status,
-                        nodes: detail.nodes, provider: "菜鸟")
+                        nodes: detail.nodes, summaryStatus: detail.summaryStatus, provider: "菜鸟")
                 }
             }
         }

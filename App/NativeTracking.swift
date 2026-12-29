@@ -13,6 +13,7 @@ struct NativeTrackLookup {
     var shipperCode: String
     var latest: String
     var nodes: [TrackNode]
+    var summaryStatus: TrackingStatus? = nil
     var receiverCity: String = ""
     var receiverAddress: String = ""
     var provider: String = ""
@@ -108,6 +109,7 @@ struct NativeTrackLookup {
     // A documented public no-key tracking endpoint can disappear or throttle.
     // Do not send cookies or recipient phone numbers to public fallback APIs.
     private static let publicFallbackKey = "native.track.publicFallback.enabled"
+    nonisolated static let publicTLSIssueKey = "native.track.publicFallback.lastTLSIssue"
     static var publicFallbackEnabled: Bool {
         get { (UserDefaults.standard.object(forKey: publicFallbackKey) as? Bool) ?? false }
         set { UserDefaults.standard.set(newValue, forKey: publicFallbackKey) }
@@ -273,7 +275,7 @@ struct NativeTrackLookup {
         if !backgroundOnly, let native = await NativeParcelSync.lookupShipment(
             mail, source: source, accountIDs: accountIDs) {
             try Task.checkCancellation()
-            if usable(native) {
+            if usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil) {
                 ParcelRunLog.record("物流查询", "来源平台返回 \(native.nodes.count) 条真实物流节点")
                 if !backgroundOnly { remember(mail) }
                 return native
@@ -333,7 +335,7 @@ struct NativeTrackLookup {
                 retain(found)
                 ParcelRunLog.record("公开查询", "轨迹较旧或为空，继续尝试其他已启用来源")
             } catch {
-                ParcelRunLog.record("公开查询", "备用查询失败")
+                ParcelRunLog.record("公开查询", error.localizedDescription, level: "警告")
                 failures.append("公开接口：" + error.localizedDescription)
             }
         }
@@ -408,21 +410,35 @@ struct NativeTrackLookup {
             }
             throw NativeSyncError.unavailable("快递鸟："+reason)
         }
-        let traces=(json["Traces"] as? [[String:Any]] ?? [])
-            .map{($0["AcceptTime"] as? String ?? "", flatten($0["AcceptStation"]))}
-            .filter{ !$0.1.isEmpty }
-            .sorted{$0.0 > $1.0}
-            .prefix(60)
-            .map{TrackNode(time:$0.0,text:$0.1)}
-        let latest=traces.first?.text ?? ""
+        let traces = (json["Traces"] as? [[String: Any]] ?? []).compactMap { trace -> TrackNode? in
+            let text = flatten(trace["AcceptStation"])
+            guard !text.isEmpty else { return nil }
+            return TrackNode(time: SyncJSON.str(trace["AcceptTime"]), text: text,
+                             status: kdniaoStatus(SyncJSON.str(trace["Action"])))
+        }
+        let nodes = Array(TrackMerge.ordered(traces).prefix(60))
+        let summaryStatus = kdniaoStatus(SyncJSON.first(json, ["StateEx", "State"]))
         // Only a genuine trace is a successful result for failover.
         // A state code without route events must not hide other providers.
-        guard !traces.isEmpty else {
+        guard let latest = nodes.first?.text else {
             throw NativeSyncError.unavailable("快递鸟没有返回这笔运单的有效物流轨迹")
         }
         if !tail.isEmpty { savePhone(tail,mail:mail) }
         return NativeTrackLookup(mailNo:mail,company:company,shipperCode:chosen,
-                                 latest:latest,nodes:Array(traces),provider:"快递鸟")
+                                 latest:latest,nodes:nodes,summaryStatus:summaryStatus,provider:"快递鸟")
+    }
+
+    private static func kdniaoStatus(_ code: String) -> TrackingStatus? {
+        // RequestType 8001 uses StateEx codes for the trace's Action as well.
+        switch code {
+        case "311": return .picked
+        case "211", "412": return .pending
+        case "301", "302": return .delivered
+        case "3", "304": return .signed
+        case "404", "406", "407": return .returned
+        case "4", "405": return .exception
+        default: return nil
+        }
     }
     // Official Kuaidi100 realtime API: POST /poll/query.do, MD5 of
     // param + key + customer, uppercase hex. Requires the user's own keys.
@@ -458,7 +474,7 @@ struct NativeTrackLookup {
             throw NativeSyncError.verify("此快递公司查询需要完整号码，已跳过备选接口")
         }
         var query: [String: String] = [
-            "com": code, "num": mail, "show": "0", "order": "desc"
+            "com": code, "num": mail, "show": "0", "order": "desc", "resultv2": "4"
         ]
         if fullPhone.range(of: #"^1[3-9][0-9]{9}$"#,
                            options: .regularExpression) != nil {
@@ -505,7 +521,8 @@ struct NativeTrackLookup {
             .compactMap { item -> TrackNode? in
                 let content = item["context"] as? String ?? ""
                 guard !content.isEmpty else { return nil }
-                return TrackNode(time: item["time"] as? String ?? "", text: content)
+                return TrackNode(time: SyncJSON.first(item, ["ftime", "time"]), text: content,
+                                 status: kuaidi100Status(SyncJSON.str(item["statusCode"])))
             }
         guard !nodes.isEmpty else {
             throw NativeSyncError.unavailable("快递100未返回物流轨迹")
@@ -513,9 +530,23 @@ struct NativeTrackLookup {
         let result = NativeTrackLookup(mailNo: mail,
             company: shippers.first(where: { $0.0 == selected })?.1 ?? "",
             shipperCode: selected, latest: nodes[0].text,
-            nodes: Array(nodes.prefix(60)), provider: "快递100")
+            nodes: Array(nodes.prefix(60)), summaryStatus: kuaidi100Status(SyncJSON.str(json["state"])),
+            provider: "快递100")
         kuaidi100SuccessCache[mail] = (Date(), result)
         return result
+    }
+
+    private static func kuaidi100Status(_ code: String) -> TrackingStatus? {
+        // With resultv2=4, both state and statusCode can use advanced codes.
+        switch code {
+        case "304": return .picked
+        case "501", "205": return .pending
+        case "301", "302": return .delivered
+        case "3", "303": return .signed
+        case "4", "6", "14": return .returned
+        case "2", "203", "204": return .exception
+        default: return nil
+        }
     }
 
     // Publicly documented free endpoint. As third-party availability is not
@@ -560,6 +591,7 @@ struct NativeTrackLookup {
         do {
             (data, response) = try await session.data(for: req)
         } catch let error as URLError {
+            if error.code == .cancelled { throw error }
             // Never bypass HTTPS certificate validation or downgrade to HTTP.
             let tlsCodes: [URLError.Code] = [
                 .secureConnectionFailed, .serverCertificateUntrusted,
@@ -567,10 +599,14 @@ struct NativeTrackLookup {
                 .serverCertificateNotYetValid, .clientCertificateRejected
             ]
             if tlsCodes.contains(error.code) {
-                throw NativeSyncError.unavailable("免费接口安全连接失败，已停止请求")
+                let message = error.code == .serverCertificateHasBadDate ?
+                    "免费查询服务的 HTTPS 证书有效期异常" : "免费查询服务的 HTTPS 验证失败"
+                UserDefaults.standard.set(message, forKey: publicTLSIssueKey)
+                throw NativeSyncError.unavailable(message)
             }
             throw NativeSyncError.unavailable("免费接口网络不可用")
         }
+        UserDefaults.standard.removeObject(forKey: publicTLSIssueKey)
         guard let http = response as? HTTPURLResponse,
               http.statusCode == 200, data.count < 500_000,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

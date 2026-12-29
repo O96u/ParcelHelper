@@ -237,6 +237,7 @@ struct PlatformAccountsPage: View {
     @State private var loginSyncBusy = false
     @State private var showPddLoginWarning = false
     @AppStorage("native.track.publicFallback.enabled") private var publicFallbackEnabled = false
+    @AppStorage(NativeTracking.publicTLSIssueKey) private var publicTLSIssue = ""
 
     private let blue = Color(red: 0.19, green: 0.49, blue: 0.96)
     private var majorPlatforms: [PlatformWebsite] {
@@ -286,7 +287,7 @@ struct PlatformAccountsPage: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("免费物流查询")
                                 .font(.system(size: 16, weight: .semibold))
-                            Text("其他来源查不到时尝试")
+                            Text(publicFallbackEnabled && !publicTLSIssue.isEmpty ? publicTLSIssue : "其他来源查不到时尝试")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 10)

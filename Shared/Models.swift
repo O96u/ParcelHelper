@@ -1,8 +1,23 @@
 import Foundation
 
+enum TrackingStatus: String, Codable, Hashable, Sendable {
+    case picked, signed, delivered, pending, returned, exception
+
+    init?(logisticsLabel: String) {
+        switch logisticsLabel {
+        case "已取件", "已自提", "已提货": self = .picked
+        case "待取件", "待自提", "待提货", "已到站", "驿站代签收", "快递柜签收": self = .pending
+        case "已签收", "已妥投", "已送达": self = .signed
+        case "本人签收", "已送达收件人": self = .delivered
+        default: return nil
+        }
+    }
+}
+
 struct TrackNode: Codable, Hashable, Identifiable, Sendable {
     var time: String
     var text: String
+    var status: TrackingStatus? = nil
     var id: String { "\(time)-\(text)" }
 }
 
@@ -51,8 +66,17 @@ enum TrackMerge {
         return best
     }
     static func ordered(_ nodes: [TrackNode]) -> [TrackNode] {
-        var seen = Set<TrackNode>()
-        let unique = nodes.filter { seen.insert($0).inserted }
+        var indices: [TrackNode: Int] = [:]
+        var unique: [TrackNode] = []
+        for node in nodes {
+            let key = TrackNode(time: node.time, text: node.text)
+            if let index = indices[key] {
+                if unique[index].status == nil { unique[index].status = node.status }
+            } else {
+                indices[key] = unique.count
+                unique.append(node)
+            }
+        }
         let dated = unique.enumerated().map { (offset: $0.offset, element: $0.element, parsed: date($0.element.time)) }
         return dated.sorted { lhs, rhs in
             switch (lhs.parsed, rhs.parsed) {
@@ -63,7 +87,8 @@ enum TrackMerge {
             }
         }.map(\.element)
     }
-    static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String) {
+    static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String,
+                      summaryStatus: TrackingStatus? = nil) {
         let old = ordered(parcel.trackNodes)
         let incoming = ordered(nodes)
         let oldDate = old.first.flatMap { date($0.time) }
@@ -79,14 +104,22 @@ enum TrackMerge {
         if accept {
             let latest = incoming.first?.text ?? summary
             if !latest.isEmpty { parcel.trackLatest = latest }
+            parcel.trackSummaryStatus = summaryStatus
         } else if parcel.trackLatest?.isEmpty != false {
             parcel.trackLatest = old.first?.text ?? incoming.first?.text
         }
+        if !accept, let summaryStatus, parcel.trackSummaryStatus != .picked {
+            if let newest = incoming.first {
+                if newest.time == old.first?.time && newest.text == old.first?.text {
+                    parcel.trackSummaryStatus = summaryStatus
+                }
+            } else if !parcel.hasDeliveryException {
+                parcel.trackSummaryStatus = summaryStatus
+            }
+        }
         if (oldDate == nil || newDate == nil || accept || newDate == oldDate),
            Parcel.isStationArrival(summary),
-           !Parcel.confirmsFinalDelivery(latest(parcel.trackNodes)?.text ?? ""),
-           !Parcel.confirmsRecipientPickup(latest(parcel.trackNodes)?.text ?? ""),
-           !Parcel.isReturn(latest(parcel.trackNodes)?.text ?? "") {
+           parcel.canUseStationSummary(latest(parcel.trackNodes)) {
             parcel.trackLatest = summary
         }
     }
@@ -111,6 +144,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var shipperCode: String? = nil
     var trackCompany: String? = nil
     var trackLatest: String? = nil
+    var trackSummaryStatus: TrackingStatus? = nil
     var trackNodes: [TrackNode] = []
     var trackUpdatedAt: Double? = nil
     var source: String? = nil
@@ -152,6 +186,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     /// both "取件完成" and "完成取件" (e.g. 菜鸟驿站完成取件).
     static func confirmsRecipientPickup(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines) == "已取件" { return true }
         let exclusions = ["快递员已取件", "快递员完成取件", "揽收取件",
                           "商家已取件", "商家完成取件", "驿站代签收",
                           "代为签收", "待取件", "请取件", "未取件",
@@ -169,18 +204,26 @@ struct Parcel: Codable, Identifiable, Hashable {
 
     /// Prefer the most recent real tracking event to the platform's summary.
     /// This also corrects the status of parcels stored before an app update.
-    var latestPickupConfirmed: Bool {
-        // Providers use both newest-first and oldest-first timelines. A
-        // confirmed recipient collection may therefore be the last node.
-        Self.confirmsRecipientPickup(currentTrackingText)
+    var latestPickupConfirmed: Bool { currentTrackingStatus == .picked }
+
+    var currentTrackingText: String { trackingText(for: TrackMerge.latest(trackNodes)) }
+
+    private func trackingText(for node: TrackNode?) -> String {
+        if let summary = trackLatest, Self.isStationArrival(summary), canUseStationSummary(node) {
+            return summary
+        }
+        return node?.text ?? trackLatest ?? ""
     }
-    var currentTrackingText: String {
-        // Saved summaries are authoritative when a provider supplies no timeline.
-        let latest = TrackMerge.latest(trackNodes)?.text ?? trackLatest ?? ""
-        if let summary = trackLatest, Self.isStationArrival(summary),
-           !Self.confirmsFinalDelivery(latest), !Self.confirmsRecipientPickup(latest),
-           !Self.isReturn(latest) { return summary }
-        return latest
+
+    fileprivate func canUseStationSummary(_ node: TrackNode?) -> Bool {
+        if let status = node?.status, status != .signed && status != .pending { return false }
+        let text = node?.text ?? ""
+        return !Self.confirmsFinalDelivery(text) && !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
+    }
+
+    var currentTrackingStatus: TrackingStatus? {
+        let node = TrackMerge.latest(trackNodes)
+        return Self.trackingStatus(trackingText(for: node), reported: node?.status, summary: trackSummaryStatus)
     }
     var isDone: Bool { lifecycle == .picked }
     /// Some JD doorstep deliveries say "您的订单已送达" without "已签收".
@@ -228,16 +271,40 @@ struct Parcel: Codable, Identifiable, Hashable {
             (["待取件", "已到站", "待自提", "待领取", "已入柜"].contains(where: text.contains) ||
              (station.contains(where: text.contains) && handoff.contains(where: text.contains)))
     }
+    static func trackingStatus(_ text: String, reported: TrackingStatus? = nil,
+                               summary: TrackingStatus? = nil) -> TrackingStatus? {
+        let status: TrackingStatus?
+        switch summary {
+        case .signed: status = reported ?? summary
+        case .pending: status = reported == .signed ? summary : reported
+        default: status = summary ?? reported
+        }
+        // A generic signature code can include station handoffs. Use the
+        // event details to distinguish them when no specific code is present.
+        if let status, status != .signed { return status }
+        if isReturn(text) { return .returned }
+        if ["拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) {
+            return .exception
+        }
+        if confirmsRecipientPickup(text) { return .picked }
+        if isStationArrival(text) { return .pending }
+        if confirmsFinalDelivery(text), signedText(text) { return .delivered }
+        return status ?? summary ?? (signedText(text) ? .signed : nil)
+    }
+
     private enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed }
     private var lifecycle: Lifecycle {
         if pickedByUser || status == 2 { return .picked }
         if let closed, !closed.isEmpty { return .closed }
-        let text = currentTrackingText
-        if Self.isReturn(text) { return .returned }
-        if ["拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) { return .exception }
-        if Self.confirmsRecipientPickup(text) { return .picked }
-        if Self.signedText(text) { return .signed }
-        if arrivedAt != nil || Self.isStationArrival(text) { return .pending }
+        switch currentTrackingStatus {
+        case .picked: return .picked
+        case .signed, .delivered: return .signed
+        case .pending: return .pending
+        case .returned: return .returned
+        case .exception: return .exception
+        case nil: break
+        }
+        if arrivedAt != nil { return .pending }
         if ([code] + codes).contains(where: {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
@@ -252,7 +319,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         case .closed: return closed ?? "已关闭"
         case .returned: return "退回中"
         case .exception: return "物流异常"
-        case .signed: return Self.confirmsFinalDelivery(currentTrackingText) ? "已送达" : "已签收"
+        case .signed: return currentTrackingStatus == .delivered ? "已送达" : "已签收"
         case .pending: return "待取件"
         case .transit: return "运输中"
         }
@@ -276,7 +343,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     }
     var firstStationArrival: Date? {
         trackNodes.compactMap { node -> Date? in
-            guard Self.isStationArrival(node.text) else { return nil }
+            guard Self.trackingStatus(node.text, reported: node.status) == .pending else { return nil }
             return TrackMerge.date(node.time)
         }.min()
     }
@@ -286,16 +353,17 @@ struct Parcel: Codable, Identifiable, Hashable {
         return pickedAt / 1000 - arrival.timeIntervalSince1970
     }
     var shippingDuration: TimeInterval? {
-        let dated = trackNodes.compactMap { node -> (Date, String)? in
+        let dated = trackNodes.compactMap { node -> (Date, TrackNode)? in
             guard let date = TrackMerge.date(node.time) else { return nil }
-            return (date, node.text)
+            return (date, node)
         }
-        let starts = dated.filter { ["已揽收", "揽收成功", "已收寄"].contains(where: $0.1.contains) }.map { $0.0 }
+        let starts = dated.filter { ["已揽收", "揽收成功", "已收寄"].contains(where: $0.1.text.contains) }.map { $0.0 }
         guard !isOtherStatus else { return nil }
         let ends = dated.filter {
-            !Parcel.isReturn($0.1) && (Parcel.confirmsFinalDelivery($0.1) ||
-            Parcel.confirmsRecipientPickup($0.1) || Parcel.isStationArrival($0.1) ||
-            Parcel.signedText($0.1))
+            switch Self.trackingStatus($0.1.text, reported: $0.1.status) {
+            case .picked, .signed, .delivered, .pending: return true
+            default: return false
+            }
         }.map { $0.0 }
         guard let start = starts.min(), let end = ends.filter({ $0 >= start }).min() else { return nil }
         return end.timeIntervalSince(start)

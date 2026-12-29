@@ -59,6 +59,48 @@ struct ParcelModelTests {
         let signed = TrackNode(time: "2026-11-23 09:00:00", text: "已签收")
         TrackMerge.apply(to: &incoming, nodes: [signed], summary: signed.text)
         precondition(!incoming.isSigned, "Historical signature must not override current transit")
+        TrackMerge.apply(to: &incoming, nodes: [signed], summary: signed.text, summaryStatus: .signed)
+        precondition(incoming.isTransit, "Historical routes must not apply their reported status")
+
+        let codedArrival = TrackNode(time: newest.time, text: newest.text, status: .pending)
+        TrackMerge.apply(to: &incoming, nodes: [codedArrival], summary: codedArrival.text)
+        precondition(incoming.isPending && incoming.trackNodes == [codedArrival, older, signed],
+                     "An existing event should gain its status code without duplicating the timeline")
+        TrackMerge.apply(to: &incoming, nodes: [], summary: "已签收", summaryStatus: .signed)
+        precondition(incoming.isPending, "A generic signature must preserve a confirmed station arrival")
+        let collected = TrackNode(time: "2026-11-24 15:00:00", text: "记录已更新", status: .picked)
+        TrackMerge.apply(to: &incoming, nodes: [collected], summary: "已到站")
+        precondition(incoming.isDone && incoming.latestPickupConfirmed && incoming.currentTrackingText == collected.text,
+                     "A confirmed pickup code must win over an outdated arrival summary")
+        let codedRoundTrip = try! JSONDecoder().decode(Parcel.self, from: JSONEncoder().encode(incoming))
+        precondition(codedRoundTrip.isDone && codedRoundTrip.trackNodes.first?.status == .picked)
+
+        incoming = initial
+        TrackMerge.apply(to: &incoming, nodes: [newest], summary: newest.text)
+        TrackMerge.apply(to: &incoming, nodes: [], summary: "已签收", summaryStatus: .signed)
+        precondition(incoming.isSigned && !incoming.isDone, "A returned package-level SIGN must update an incomplete route")
+        let returned = TrackNode(time: "2026-11-24 18:00:00", text: "记录已更新", status: .returned)
+        TrackMerge.apply(to: &incoming, nodes: [returned], summary: returned.text)
+        precondition(incoming.isOtherStatus && incoming.trackSummaryStatus == nil,
+                     "A newer event must clear the older package-level status")
+        TrackMerge.apply(to: &incoming, nodes: [], summary: "已取件", summaryStatus: .picked)
+        precondition(incoming.isOtherStatus, "An undated summary must not override a return event")
+        incoming = initial
+        TrackMerge.apply(to: &incoming, nodes: [codedArrival], summary: "已取件", summaryStatus: .picked)
+        precondition(incoming.isDone, "The current pickup status can be newer than the last station event")
+        TrackMerge.apply(to: &incoming, nodes: [], summary: "已签收", summaryStatus: .signed)
+        precondition(incoming.isDone, "An undated summary must not discard a confirmed pickup")
+
+        incoming = initial
+        TrackMerge.apply(to: &incoming, nodes: [], summary: "记录已更新", summaryStatus: .pending)
+        precondition(incoming.isPending, "A station handoff code requires no delivery text or pickup code")
+        TrackMerge.apply(to: &incoming, nodes: [collected], summary: "待取件", summaryStatus: .pending)
+        precondition(incoming.isDone, "A dated pickup event takes precedence over a station summary")
+        precondition(TrackingStatus(logisticsLabel: "驿站代签收") == .pending)
+        precondition(TrackingStatus(logisticsLabel: "已签收") == .signed)
+        precondition(TrackingStatus(logisticsLabel: "已自提") == .picked)
+        precondition(TrackingStatus(logisticsLabel: "交易成功") == nil)
+        precondition(TrackingStatus(logisticsLabel: "3") == nil, "Do not reuse another provider's numeric code")
         incoming = initial
         incoming.arrivedAt = 42
         incoming.trackLatest = "派送异常，退回寄件人"
@@ -123,13 +165,15 @@ struct ParcelModelTests {
         legacyJSON.removeValue(forKey: "linkedOrderIDs")
         legacyJSON.removeValue(forKey: "retainedLocally")
         let decodedLegacy = try! JSONDecoder().decode(Parcel.self, from: JSONSerialization.data(withJSONObject: legacyJSON))
-        precondition(decodedLegacy.linkedOrderIDs == nil && decodedLegacy.retainedLocally == nil)
+        precondition(decodedLegacy.linkedOrderIDs == nil && decodedLegacy.retainedLocally == nil &&
+                     decodedLegacy.trackSummaryStatus == nil)
         for (text, expected) in [
             ("驿站代签收", "待取件"),
             ("快递柜签收", "待取件"),
             ("预计到达菜鸟驿站", "运输中"),
             ("已派送至本人", "已送达"),
             ("您已取走", "已取件"),
+            ("已取件", "已取件"),
             ("包裹退回中", "退回中"),
             ("派送异常", "物流异常")
         ] {

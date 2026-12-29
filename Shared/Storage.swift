@@ -107,7 +107,7 @@ import WidgetKit
                     if !existing.codes.contains(code) { existing.codes.append(code) }
                 }
                 TrackMerge.apply(to: &existing, nodes: parcel.trackNodes,
-                                 summary: parcel.trackLatest ?? "")
+                                 summary: parcel.trackLatest ?? "", summaryStatus: parcel.trackSummaryStatus)
                 existing.trackUpdatedAt = max(existing.trackUpdatedAt ?? 0, parcel.trackUpdatedAt ?? 0)
                 if parcel.pickedByUser || parcel.isDone && !existing.isDone {
                     existing.status = 2

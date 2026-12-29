@@ -130,6 +130,9 @@ import WebKit
                 p.station = station
                 p.code = SyncJSON.pickup(SyncJSON.str(item["pick_code"]))
                 p.arrived = !p.code.isEmpty
+                let status = pddStatus(item)
+                p.latest = status.label
+                p.summaryStatus = status.value
                 if SyncJSON.isMail(p.mailNo) {
                     // Detailed route is fetched only for a small, bounded batch.
                     if output.count < 12 {
@@ -138,11 +141,12 @@ import WebKit
                             let params = URLComponents(string: jump)?.queryItems ?? []
                             let order = params.first(where: { $0.name == "order_sn" })?.value ?? ""
                             let sourceType = params.first(where: { $0.name == "source_type" })?.value ?? SyncJSON.str(item["source_type"])
-                            let (name, tracks, eta) = try await pddTrack(p.mailNo, accountID: accountID, orderSN: order, sourceType: sourceType)
-                            if !name.isEmpty { p.company = name }
-                            p.tracks = tracks
-                            p.latest = tracks.first?.text ?? ""
-                            p.eta = eta
+                            let detail = try await pddTrack(p.mailNo, accountID: accountID, orderSN: order, sourceType: sourceType)
+                            if !detail.company.isEmpty { p.company = detail.company }
+                            p.tracks = detail.nodes
+                            if !detail.latest.isEmpty { p.latest = detail.latest }
+                            if p.summaryStatus != .picked { p.summaryStatus = detail.status ?? p.summaryStatus }
+                            p.eta = detail.eta
                         } catch {
                             // An individual shipment must not abort other packages.
                             ParcelRunLog.record("拼多多", "单件物流查询未完成，保留驿站包裹", level: "警告")
@@ -152,10 +156,52 @@ import WebKit
                 output.append(p)
             }
         }
+        // Collected parcels may drop out of the station list. Recheck their
+        // waybills through the same authorized account and keep the work bounded.
+        let seen = Set(output.map { $0.mailNo.uppercased() })
+        let missing = ParcelStore.shared.snapshot.parcels.filter { parcel in
+            let mail = parcel.mailNo ?? ""
+            let accounts = parcel.linkedAccounts ?? []
+            let source = parcel.source ?? parcel.srcApp?.id
+            let belongs = accounts.contains(accountID) ||
+                (accounts.isEmpty && source == "pdd" && accountID == ParcelAccounts.legacyID("pdd"))
+            return belongs &&
+                (parcel.isPending || parcel.isTransit) && SyncJSON.isMail(mail) && !seen.contains(mail.uppercased())
+        }.sorted { $0.uuid < $1.uuid }
+        if !missing.isEmpty {
+            let key = "native.pdd.missingTrackCursor." + accountID
+            let cursor = max(0, UserDefaults.standard.integer(forKey: key)) % missing.count
+            let batch = (missing.dropFirst(cursor) + missing.prefix(cursor)).prefix(3)
+            for parcel in batch {
+                try Task.checkCancellation()
+                guard let mail = parcel.mailNo, let detail = try? await pddTrack(mail, accountID: accountID),
+                      !detail.nodes.isEmpty || detail.status != nil else { continue }
+                var row = NativeSyncParcel(source: "pdd")
+                row.accountID = accountID
+                row.mailNo = mail
+                row.company = detail.company
+                row.latest = detail.latest
+                row.summaryStatus = detail.status
+                row.tracks = detail.nodes
+                output.append(row)
+            }
+            try Task.checkCancellation()
+            UserDefaults.standard.set((cursor + batch.count) % missing.count, forKey: key)
+        }
         return output
     }
 
-    static func pddTrack(_ mail: String, accountID: String? = nil, orderSN: String = "", sourceType: String = "") async throws -> (String, [TrackNode], String) {
+    private static func pddStatus(_ row: [String: Any]) -> (value: TrackingStatus?, label: String) {
+        let fields = ["shipping_status_desc", "status_desc", "package_status_desc", "status", "shipping_status"]
+        for field in fields {
+            let label = SyncJSON.str(row[field])
+            if let value = TrackingStatus(logisticsLabel: label) { return (value, label) }
+        }
+        return (nil, "")
+    }
+
+    static func pddTrack(_ mail: String, accountID: String? = nil, orderSN: String = "", sourceType: String = "") async throws
+        -> (company: String, nodes: [TrackNode], eta: String, latest: String, status: TrackingStatus?) {
         guard var parts = URLComponents(string: "https://api.pinduoduo.com/api/express/shipping/track") else {
             throw NativeSyncError.badResponse("运单接口不可用")
         }
@@ -175,7 +221,12 @@ import WebKit
                 default: response = [:]
                 }
             }
-            if SyncJSON.list(SyncJSON.dict(response["shipping"])["traces"]).isEmpty {
+            let shipping = SyncJSON.dict(response["shipping"])
+            let reportedMail = SyncJSON.first(shipping, ["tracking_number", "mail_no"])
+            let status = pddStatus(shipping).value
+            if (SyncJSON.list(shipping["traces"]).isEmpty && status == nil) ||
+                (status != nil && reportedMail.isEmpty) ||
+                (!reportedMail.isEmpty && reportedMail.caseInsensitiveCompare(mail) != .orderedSame) {
                 try Task.checkCancellation()
                 response = try await pddJSON(path, accountID: accountID)
             }
@@ -183,14 +234,22 @@ import WebKit
             response = try await pddJSON(path, accountID: accountID)
         }
         let shipping = SyncJSON.dict(response["shipping"])
+        let reportedMail = SyncJSON.first(shipping, ["tracking_number", "mail_no"])
+        guard reportedMail.isEmpty || reportedMail.caseInsensitiveCompare(mail) == .orderedSame else {
+            throw NativeSyncError.badResponse("拼多多返回的运单号不匹配")
+        }
+        let status = pddStatus(shipping)
         let nodes = SyncJSON.list(shipping["traces"]).compactMap { o -> TrackNode? in
-            let text = SyncJSON.first(o, ["info", "desc"])
+            let state = pddStatus(o)
+            let description = SyncJSON.first(o, ["info", "desc"])
+            let text = description.isEmpty ? state.label : description
             guard !text.isEmpty else { return nil }
-            return TrackNode(time: SyncJSON.str(o["time"]), text: text)
+            return TrackNode(time: SyncJSON.str(o["time"]), text: text, status: state.value)
         }
         let forecast = SyncJSON.dict(shipping["time_forecast"])
+        let latest = status.label.isEmpty ? (TrackMerge.latest(nodes)?.text ?? "") : status.label
         return (SyncJSON.str(shipping["shipping_name"]), nodes,
-                SyncJSON.str(forecast["time_forecast_desc"]))
+                SyncJSON.str(forecast["time_forecast_desc"]), latest, status.value)
     }
 
 }

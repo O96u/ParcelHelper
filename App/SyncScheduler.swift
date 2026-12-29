@@ -64,7 +64,7 @@ import SwiftUI
                     $0.uuid == parcel.uuid && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (parcel.linkedAccounts ?? [])
                 }) else { continue }
                 let previous = current
-                TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest)
+                TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
                 if !found.company.isEmpty { current.trackCompany = found.company }
                 if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
                 if !found.isCached {

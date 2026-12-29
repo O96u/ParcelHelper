@@ -50,6 +50,7 @@ private struct WebOrder: Decodable {
     var code: String? = nil
     var station: String? = nil
     var verified: Bool? = nil
+    var summaryStatus: TrackingStatus? = nil
 }
 private struct WebShipment: Decodable {
     var mail: String
@@ -58,6 +59,7 @@ private struct WebShipment: Decodable {
     var pickup: String
     var station: String
     var tracks: [TrackNode]
+    var summaryStatus: TrackingStatus? = nil
     var login: Bool?
     var verify: Bool?
 }
@@ -557,6 +559,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         var m=t.match(/【([^】]{2,60}(?:驿站|自提点|代收点|快递柜|自提柜|超市)[^】]{0,25})】/);
         return m?m[1].slice(0,80):'';
       }
+      function trackingStatus(value){
+        var label=clean(value,40).trim();
+        if(['已取件','已自提','已提货'].includes(label))return 'picked';
+        if(['待取件','待自提','待提货','已到站','驿站代签收','快递柜签收'].includes(label))return 'pending';
+        if(['已签收','已妥投','已送达'].includes(label))return 'signed';
+        return ['本人签收','已送达收件人'].includes(label)?'delivered':null;
+      }
       function isInstant(o,progress){
         var deals=o.specialDealList||[];
         if(Array.isArray(deals)&&deals.some(function(v){return v&&(v.isStore2Home===true||v.isStore2Home===1||v.isStore2Home==='1')}))return true;
@@ -587,7 +596,9 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         var detailLink=jdURL(o.orderDetailLink);
         if(!link&&/deal_wuliu|logistics|ordertrack|expressdetail/i.test(detailLink))link=detailLink;
         var courierProgress=/配送中|正在配送|配送途中|派送中|正在派送|运输中|已揽收|已发货|已出库|快递员|配送员|物流运输/.test(desc);
-        var verified=p.progressId==='logistics'||/deal_wuliu|logistics|ordertrack|expressdetail/i.test(link)||courierProgress||/待收货|等待收货|待取件|待自提|待提货/.test(status);
+        var logisticsProgress=p.progressId==='logistics'||/deal_wuliu|logistics|ordertrack|expressdetail/i.test(link);
+        var summaryStatus=(logisticsProgress?trackingStatus(msg):null)||trackingStatus(status);
+        var verified=!!summaryStatus||logisticsProgress||courierProgress||/待收货|等待收货|待取件|待自提|待提货/.test(status);
         var active=/待发货|待收货|待出库|运输|配送|派送|待取|已出库|正在出库|waitreceive|shipping|delivering/i.test(status);
         // Ignore unrelated orders: a structured courier link/track or an
         // active shipping state/pickup code is required.
@@ -595,7 +606,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         return {id:id,title:clean(goods.wareName||o.wareName||'京东订单',170),
           status:status,sku:sku,shop:shop,link:link,
           summary:msg||promptValue||clean(p.tip,200)||status,code:code,
-          station:station(desc),verified:verified};
+          station:station(desc),verified:verified,summaryStatus:summaryStatus};
       }
       function consume(root){
         var lists=[],steps=0;
@@ -640,8 +651,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         function scan(node,depth){
           if(!node||typeof node!=='object'||depth>9||steps++>5000||found)return;
           if(Array.isArray(node)){node.slice(0,45).forEach(function(x){scan(x,depth+1)});return}
-          if(Array.isArray(node.tracePointVOList)&&node.tracePointVOList.length){
-            var tracks=node.tracePointVOList.slice(0,45).map(function(x){
+          var summary=clean(node.wlStateDesc,450);
+          var summaryStatus=trackingStatus(summary);
+          var mail=clean(node.carriageId||node.waybillCode||node.mailNo,40);
+          var identifiedStatus=summaryStatus&&/^[A-Za-z0-9-]{8,40}$/.test(mail);
+          var traces=Array.isArray(node.tracePointVOList)?node.tracePointVOList:[];
+          if(traces.length||identifiedStatus){
+            var tracks=traces.slice(0,45).map(function(x){
               if(!x||typeof x!=='object')return null;
               var date=clean(x.createTime,40),desc=clean(x.wlStateDesc,450);
               if(!date||!desc)return null;
@@ -653,13 +669,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     pad(dt.getHours())+':'+pad(dt.getMinutes())+':'+pad(dt.getSeconds());
                 }
               }
-              return {time:date,text:desc};
+              return {time:date,text:desc,status:trackingStatus(desc)};
             }).filter(Boolean);
-            if(tracks.length){
+            if(tracks.length||identifiedStatus){
               tracks.sort(function(a,b){return b.time.localeCompare(a.time)});
-              found={mail:clean(node.carriageId||node.waybillCode||node.mailNo,40),
-                company:clean(node.carrier,50),latest:tracks[0].text,
-                pickup:pickup(tracks[0].text),station:station(tracks[0].text),tracks:tracks};
+              var latest=summaryStatus?summary:tracks[0].text;
+              found={mail:mail,company:clean(node.carrier,50),latest:latest,
+                pickup:pickup(latest),station:station(latest),tracks:tracks,summaryStatus:summaryStatus};
               // Accept explicitly named pickup fields only within this shipment.
               var explicit=clean(node.pickupCode||node.takeCode||node.pickup_code||node.take_code,30);
               if(/^[A-Za-z0-9][A-Za-z0-9-]{2,19}$/.test(explicit)&&!/^(none|null|undefined|needsms)$/i.test(explicit))found.pickup=explicit;
@@ -679,7 +695,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
           var str=typeof raw==='string'?raw:JSON.stringify(raw);
           if(!str||str.length>2097152)return;
           var hasOrders=str.indexOf('"orderList"')>=0;
-          var hasLogs=str.indexOf('"tracePointVOList"')>=0;
+          var hasLogs=str.indexOf('"tracePointVOList"')>=0||str.indexOf('"wlStateDesc"')>=0;
           if(!hasOrders&&!hasLogs)return;
           var root=typeof raw==='string'?JSON.parse(raw):raw;
           if(hasOrders)consume(root);
@@ -1102,7 +1118,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                         return
                     }
                 }
-                if self.platform == "jd" && !available.isEmpty {
+                if self.platform == "jd" && (result.structured == true || !available.isEmpty) {
                     let account = self.accountID ?? ParcelAccounts.activeID(for: "jd")
                     let prefix = (account == ParcelAccounts.legacyID("jd") ? "jd" : "jd:" + account) + ":"
                     var knownIDs = Set(available.map(\.id))
@@ -1121,9 +1137,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     let account = self.accountID ?? ParcelAccounts.activeID(for: self.platform)
                     let prefix = account == ParcelAccounts.legacyID(self.platform) ? self.platform : self.platform + ":" + account
                     let known = ParcelStore.shared.snapshot.parcels.contains {
-                        $0.allOrderIDs.contains(prefix + ":" + order.id) && !$0.isDone && !$0.isSigned
+                        $0.allOrderIDs.contains(prefix + ":" + order.id) && !$0.isDone &&
+                            (!$0.isSigned || order.summaryStatus == .picked)
                     }
                     if known { return true }
+                    if order.summaryStatus == .picked || order.summaryStatus == .signed || order.summaryStatus == .delivered {
+                        return false
+                    }
                     return !["退款", "已关闭", "已完成", "交易成功", "已收货", "已取件", "确认收货"].contains {
                         order.status.contains($0)
                     } && (!order.status.contains("已签收") ||
@@ -1182,6 +1202,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                 }
             }
         }
+        private func jdParcel(for order: WebOrder) -> Parcel? {
+            let account = accountID ?? ParcelAccounts.activeID(for: "jd")
+            let prefix = account == ParcelAccounts.legacyID("jd") ? "jd" : "jd:" + account
+            let matched = ParcelStore.shared.snapshot.parcels.filter { $0.allOrderIDs.contains(prefix + ":" + order.id) }
+            return matched.count == 1 ? matched.first : nil
+        }
+
         private func preserveJDOrderSummary(_ order: WebOrder,
                                             tracks: [TrackNode] = [],
                                             note: String? = nil) {
@@ -1190,6 +1217,10 @@ private struct NativeWebOrderReader: UIViewRepresentable {
             let summary = (note ?? order.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let isVerified = order.verified == true
             guard !code.isEmpty || (isVerified && !summary.isEmpty) else { return }
+            if order.summaryStatus == .picked || order.summaryStatus == .signed || order.summaryStatus == .delivered {
+                // Order-level completion is only attributable to an existing single parcel.
+                guard jdParcel(for: order) != nil else { return }
+            }
             // A verified courier status or pickup code may exist before JD
             // generates a waybill. Never use the order number as a fake waybill.
             if let slot = loaded.firstIndex(where: {
@@ -1212,6 +1243,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
             item.code = code
             item.station = order.station ?? ""
             item.latest = summary
+            item.summaryStatus = order.summaryStatus
             item.tracks = tracks
             item.arrived = !code.isEmpty || Parcel.isStationArrival(summary)
             loaded.append(item)
@@ -1338,6 +1370,11 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     item.station = shipment.station.isEmpty && self.platform == "jd" && order.verified == true
                         ? (order.station ?? "") : shipment.station
                     item.tracks = shipment.tracks
+                    item.summaryStatus = shipment.summaryStatus
+                    if item.summaryStatus == nil, self.platform == "jd", let known = self.jdParcel(for: order),
+                       (known.mailNo ?? "").isEmpty || known.mailNo?.caseInsensitiveCompare(item.mailNo) == .orderedSame {
+                        item.summaryStatus = order.summaryStatus
+                    }
                     item.arrived = !item.code.isEmpty || Parcel.isStationArrival(item.latest) || Parcel.isStationArrival(order.summary ?? "")
                     if let slot = self.loaded.firstIndex(where: {
                         $0.orderID == item.orderID && $0.mailNo.isEmpty
@@ -1598,7 +1635,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
           }
           var login=/请登录|登录后查看/.test(txt)&&!mail&&!(hooked&&hooked.mail);
           var verify=/滑块验证|安全验证|人机验证/.test(txt);
-          if(hooked&&hooked.tracks&&hooked.tracks.length){
+          if(hooked&&((hooked.tracks&&hooked.tracks.length)||hooked.summaryStatus)){
             // Do not borrow a code from another shipment on a multi-parcel page.
             var sameMail=!!mail&&!!hooked.mail&&mail.toUpperCase()===hooked.mail.toUpperCase();
             var result=Object.assign({},hooked,{login:login,verify:verify});

@@ -212,7 +212,7 @@ struct NativeTrackSearchPage: View {
         item.mailNo=r.mailNo
         if !r.company.isEmpty { item.trackCompany=r.company }
         if !r.shipperCode.isEmpty { item.shipperCode=r.shipperCode }
-        TrackMerge.apply(to: &item, nodes: r.nodes, summary: r.latest)
+        TrackMerge.apply(to: &item, nodes: r.nodes, summary: r.latest, summaryStatus: r.summaryStatus)
         if !r.receiverCity.isEmpty { item.receiverCity=r.receiverCity }
         if !r.receiverAddress.isEmpty { item.receiverAddress=r.receiverAddress }
         item.trackUpdatedAt=Date().timeIntervalSince1970*1000
