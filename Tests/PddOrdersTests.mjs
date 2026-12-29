@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('../App/PddOrderSync.swift', import.meta.url), 'utf8');
+async function read(name, window = {}, innerText = '', pathname = '/orders.html', attrs = [], request = async () => null, origin = 'https://mobile.yangkeduo.com') {
+  const script = source.split('private static let ' + name + ' = #"""')[1].split('"""#')[0];
+  const document = { body: { innerText }, querySelectorAll: selector =>
+    selector === '[data-order-sn]' ? attrs.map(row => ({getAttribute: key => row[key]})) : [] };
+  const api=source.split('private static let webAPI = #"""')[1].split('"""#')[0];
+  window.top=window;
+  const context={window,document,location:{origin,pathname,href:origin+pathname+'?order_sn=261229-123456'},
+    URL,AbortController,setTimeout,clearTimeout,allowFallback:true,checkSplit:true,orderSn:'261229-123456',
+    fetch:async (url,options)=>({ok:true,json:()=>request(url,options)})};
+  return JSON.parse(await vm.runInNewContext('(async()=>{'+api+script+'})()',context));
+}
+const list = 'orderListJS', detail = 'packageDetailsJS';
+const result = await read(list, {
+  rawData: {store: {orders: [{orderSn:'261229-123456', orderStatusDesc:'待收货'}]}},
+  __INITIAL_STATE__: {orders: [{order_sn:'261229-123457', status_desc:'运输中'}]}
+}, '全部 3 已签收 1 运输中 2', '/orders.html', [
+  {'data-order-sn':'261229-123458'}, {'data-order-sn':'261229-123456','data-tracking-number':'SF123456789'}
+]);
+assert.equal(result.orders.length,3);
+assert.equal(result.orders[0].trackingNumber,'SF123456789');
+assert.equal(result.orders[0].status,'待收货');
+assert.equal((await read(list)).empty,false);
+assert.equal((await read(list,{},'暂无订单')).empty,true);
+for (const name of [list, detail]) {
+  assert.equal((await read(name,{},'','/login.html')).login,true);
+  assert.equal((await read(name,{},'安全验证')).blocked,true);
+}
+assert.equal((await read(detail,{rawData:{store:{trace_data:{shipping:{mail_no:'ST123456789'}}}}})).mailNo,'ST123456789');
+assert.equal((await read(detail,{},'物流单号：ZT123456789')).mailNo,'ZT123456789');
+const grouped = await read(list, {rawData:{orders:[{type:2,orders:[
+  {order_sn:'261229-123456',order_status_prompt:'待收货',order_goods:[{goods_name:'方便面'}]},
+  {orderSn:'261229-123457',orderStatusPrompt:'运输中',orderGoods:[{goodsName:'鼠标'}]}
+]}]}});
+assert.deepEqual(grouped.orders.map(o=>[o.title,o.status]),[['方便面','待收货'],['鼠标','运输中']]);
+const nested = await read(detail,{rawData:{store:{}},__INITIAL_STATE__:{page:{
+  other:{orderSn:'261229-123457',shipping:{trackingNumber:'WRONG123456'}},
+  current:{orderSn:'261229-123456',shipping:{trackingNumber:'ST123456789',traces:[{timestamp:1798500000,info:'运输中'}]}}
+}}});
+assert.equal(nested.mailNo,'ST123456789');
+assert.equal(nested.tracks[0].time,'1798500000');
+const page = Array.from({length:20},(_,i)=>({order_sn:'261229-'+(200000+i),offset:'cursor'+i}));
+let calls=0;
+const paged=await read(list,{__NEXT_DATA__:{props:{pageProps:{initialState:{orders:page}}}}},'','/orders.html',[],(url,opts)=>{
+  calls++;
+  const args=JSON.parse(opts.body);
+  assert.equal(args.page,2);
+  assert.equal(args.offset,'cursor19');
+  return {orders:[page[0],{order_sn:'261229-999999',order_status_prompt:'运输中'}]};
+});
+assert.equal(calls,1);
+assert.equal(paged.orders.length,21);
+const cut=await read(list,{rawData:{orders:page}});
+assert.equal(cut.partial,true);
+assert.equal(cut.orders.length,20);
+const fallback=await read(list,{},'','/orders.html',[],()=>({orders:[page[0]]}));
+assert.equal(fallback.orders.length,1);
+const blocked=await read(list,{},'','/orders.html',[],()=>({error_code:54001}));
+assert.equal(blocked.blocked,true);
+const split=await read(detail,{rawData:{store:{traceData:{shipping:{trackingNumber:'SF123456789'},
+  packageInfoJumpUrl:'https://example.org/?shipping_id=12'}}}},'','/goods_express.html',[],(url)=>{
+  assert.equal(url.origin,'https://mobile.yangkeduo.com');
+  assert.equal(url.searchParams.get('shipping_id'),'12');
+  return {result:{list:[{tracking_number:'SF123456789'},{tracking_number:'JD123456789'},
+    {tracking_number:'JD123456789'},{tracking_number:'BAD123456',order_sn:'261229-999999'}]}};
+});
+assert.deepEqual(split.extraMails,['JD123456789']);
+let external=0;
+await read(list,{},'','/orders.html',[],()=>{external++},'https://example.org');
+assert.equal(external,0);
+console.log('PASS: PDD orders and logistics');

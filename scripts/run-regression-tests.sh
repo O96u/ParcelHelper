@@ -22,4 +22,7 @@ echo "== JD order fixtures =="
 node Tests/JDOrdersHookTests.mjs
 node Tests/CainiaoIdentityPhaseTests.mjs
 node Tests/PddVisibleQRTests.mjs
+node Tests/PddOrdersTests.mjs
+node Tests/TaobaoOrdersTests.mjs
+node Tests/ShopOrdersTests.mjs
 echo "PASS: all offline regression suites"

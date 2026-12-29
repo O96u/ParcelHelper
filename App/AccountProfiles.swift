@@ -14,7 +14,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
 
 @MainActor enum ParcelAccounts {
     private static let storageKey = "native.account.profiles.v1"
-    private static let platforms = ["taobao", "jd", "pdd", "fengchao"]
+    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "douyin"]
     private static var generations: [String: Int] = [:]
     private static var unlinking = Set<String>()
     static func syncGeneration(_ accountID: String) -> Int { generations[accountID, default: 0] }
@@ -43,6 +43,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func accounts(for platform: String) -> [ParcelAccountProfile] {
         let kind = canonical(platform)
         guard platforms.contains(kind) else { return [] }
+        if ShopOrderReader.supports(kind) { return saved.filter { $0.platform == kind } }
         let legacyName = UserDefaults.standard.string(
             forKey: "native.account.legacy.name." + kind) ?? "原有账号"
         let legacy = ParcelAccountProfile(id: legacyID(kind), platform: kind,
@@ -140,12 +141,16 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         let kind = canonical(platform)
         if kind == "fengchao" { return NativeFengchao.hasSession(for: accountID) }
         if kind == "pdd" && !PddSessionVault.token(for: accountID).isEmpty { return true }
-        let domain = kind == "taobao" ? "taobao.com" :
-                     kind == "jd" ? "jd.com" : "yangkeduo.com"
-        // Gateway cookies alone are not proof of a completed Taobao login.
-        let names: Set<String> = kind == "taobao" ?
-            ["unb", "tracknick"] :
-            kind == "jd" ? ["pt_key"] : ["PDDAccessToken"]
+        let domain: String
+        let names: Set<String>
+        switch kind {
+        case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
+        case "jd": domain = "jd.com"; names = ["pt_key"]
+        case "mistore": domain = "mi.com"; names = ["serviceToken"]
+        case "douyin": domain = "douyin.com"; names = ["sessionid"]
+        case "pdd": domain = "yangkeduo.com"; names = ["PDDAccessToken"]
+        default: return false
+        }
         let cookies = await websiteDataStore(for: accountID).httpCookieStore.allCookies()
         return cookies.contains {
             names.contains($0.name) && !$0.value.isEmpty &&
@@ -172,7 +177,11 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         // activeID() already falls back to legacy and loses this information.
         let wasDefault = activeID(for: account.platform) == account.id
         if account.platform == "fengchao" { NativeFengchao.logout(for: account.id) }
-        if account.platform == "pdd" { PddSessionVault.clear(for: account.id) }
+        if account.platform == "pdd" {
+            PddSessionVault.clear(for: account.id)
+            UserDefaults.standard.removeObject(forKey: "native.pdd.orders.result." + account.id)
+            UserDefaults.standard.removeObject(forKey: "native.pdd.orderCursor." + account.id)
+        }
         if account.isLegacy {
             // Leave other platforms' default WebKit data intact.
             let domains = account.platform == "taobao"
@@ -190,6 +199,11 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
             // The login/sync WKWebViews must have been dismissed already.
             try await WKWebsiteDataStore.remove(forIdentifier: uuid)
             write(saved.filter { $0.id != account.id })
+        }
+        if ShopOrderReader.supports(account.platform) {
+            for key in ["native.sync.result.", "native.sync.success.", "native.shop.cursor."] {
+                UserDefaults.standard.removeObject(forKey: key + account.platform + "." + account.id)
+            }
         }
         ParcelStore.shared.removeImportedParcels(linkedTo: account.id, platform: account.platform)
         if wasDefault {
@@ -627,7 +641,7 @@ struct MultiAccountPage: View {
     private var brandID: String { platformID == "cainiao" ? "cainiao" : kind }
     private var title: String {
         ["taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
-         "pdd": "拼多多", "fengchao": "丰巢"][brandID] ?? kind
+         "pdd": "拼多多", "fengchao": "丰巢", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
     }
     private var records: [ParcelAccountProfile] { ParcelAccounts.accounts(for: kind) }
     private var currentID: String { ParcelAccounts.activeID(for: kind) }
@@ -635,6 +649,13 @@ struct MultiAccountPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if ShopOrderReader.supports(kind) {
+                    Text("在商城网页完成登录后，包裹助手会在前台同步已发货订单。网页授权和订单读取结果分别显示。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if kind == "douyin" {
+                    NavigationLink("手动导入抖音物流") { DouyinImportView() }
+                }
                 Text("授权账号")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
@@ -726,9 +747,7 @@ struct MultiAccountPage: View {
                         finishLogin(account)
                     }
                 } else if let url = PlatformCatalog.rows.first(where: { $0.id == brandID })?.login {
-                    PlatformWebLogin(url: kind == "pdd"
-                                     ? URL(string: "https://m.pinduoduo.net/mdkd/package?tab=ID_CODE")!
-                                     : url, platformID: brandID,
+                    PlatformWebLogin(url: url, platformID: brandID,
                                      accountID: account.id) {
                         finishLogin(account)
                     }
@@ -862,7 +881,7 @@ struct MultiAccountPage: View {
     private func accountCard(_ account: ParcelAccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image("brand_" + brandID)
+                Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
                     .resizable().scaledToFill()
                     .frame(width: 45, height: 45)
                     .clipShape(RoundedRectangle(cornerRadius: 13))
@@ -902,7 +921,7 @@ struct MultiAccountPage: View {
                         pendingPddAccount = account
                         pddConsent = true
                     } else {
-                        if kind == "taobao" {
+                        if kind == "taobao" || ShopOrderReader.supports(kind) {
                             ParcelAccounts.invalidateSync(account.id)
                         }
                         loginAccount = account
@@ -952,7 +971,11 @@ struct MultiAccountPage: View {
             }
             .font(.subheadline)
             .controlSize(.regular)
+            if ShopOrderReader.supports(kind) {
+                ShopSyncStatus(platform: kind, accountID: account.id)
+            }
             if kind == "pdd" && validAccounts.contains(account.id) {
+                PddOrderResultLabel(accountID: account.id)
                 Button {
                     managePhoneAccount = account
                 } label: {
@@ -1030,6 +1053,10 @@ struct MultiAccountPage: View {
             } catch {
                 messages.append("菜鸟驿站：" + error.localizedDescription)
             }
+        } else if ShopOrderReader.supports(kind) {
+            let queued = await NativeWebAutoSync.shared.request(kind, force: true, accountID: account.id)
+            let reason = NativeWebAutoSync.shared.lastQueueDecision(kind, accountID: account.id)
+            messages.append(queued ? "已安排" + title + "订单同步，结果将在账号下方显示" : reason)
         } else if kind == "jd" {
             let queued = await NativeWebAutoSync.shared.request(
                 "jd", force: true, accountID: account.id)
@@ -1041,15 +1068,31 @@ struct MultiAccountPage: View {
                 let result = try await NativeParcelSync.run(
                     kind, force: true, accountID: account.id)
                 messages.append(result.description)
-                if kind == "pdd" && PddAccountProtection.webAccessAllowed {
-                    _ = await NativeWebAutoSync.shared.request(
-                        "pdd", force: true, accountID: account.id)
-                }
             } catch {
                 messages.append(error.localizedDescription)
+            }
+            if kind == "pdd" {
+                let queued = await NativeWebAutoSync.shared.request(
+                    "pdd", force: true, accountID: account.id)
+                let reason = await NativeWebAutoSync.shared.lastQueueDecision("pdd", accountID: account.id)
+                messages.append(queued ? "购物订单已排队，完成后可在账号下查看结果" : "购物订单：" + reason)
             }
         }
         notice = messages.joined(separator: "\n")
         await reload()
+    }
+}
+
+private struct PddOrderResultLabel: View {
+    @AppStorage private var result: String
+
+    init(accountID: String) {
+        _result = AppStorage(wrappedValue: "", "native.pdd.orders.result." + accountID)
+    }
+
+    var body: some View {
+        if !result.isEmpty {
+            Text("上次" + result).font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

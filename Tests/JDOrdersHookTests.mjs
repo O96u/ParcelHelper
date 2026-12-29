@@ -192,4 +192,19 @@ const busy = JSON.parse(vm.runInNewContext(orders,{
 }));
 assert.equal(busy.problem,"busy");
 assert.equal(busy.orders.length,0);
-console.log("PASS: JD order fixtures, pagination, explicit pickup, empty responses, busy page and origin isolation");
+
+const updated = new FakeXHR();
+updated.responseURL = logisticsXHR.responseURL;
+updated.responseText = JSON.stringify({body:{
+  carrierInfos:[{waybillNumber:'JD123456789',carrierName:'京东物流'}],
+  orderMessageList:[{crateTime:'2026-11-25 09:00',message:'已到站，请取件'}],
+  virtualNumberInfo:{virtualNumber:'3-2-5432',stationName:'测试站'}
+}});
+updated.send();
+const nextRoute=win.ParcelHelperJD.logistics();
+assert.equal(nextRoute.mail,'JD123456789');
+assert.equal(nextRoute.pickup,'3-2-5432');
+assert.equal(nextRoute.station,'测试站');
+assert.equal(nextRoute.tracks[0].text,'已到站，请取件');
+
+console.log("PASS: JD order pagination, tracking, pickup and origin isolation");

@@ -34,6 +34,7 @@ struct NativeSyncParcel: Sendable {
     var summaryStatus: TrackingStatus? = nil
     var tracks: [TrackNode] = []
     var arrived: Bool = false
+    var arrivalTime: Double? = nil
     var eta: String = ""
 }
 struct NativeSyncResult {
@@ -440,7 +441,7 @@ enum SyncJSON {
             let detail = error.localizedDescription
             UserDefaults.standard.set(detail, forKey: "native.sync.result." + id)
             UserDefaults.standard.set(detail, forKey: "native.sync.result." + id + "." + selected)
-            Task { await ParcelNotifications.notifySyncFailure(platform: id, accountID: selected) }
+            Task { await ParcelNotifications.notifySyncFailure(platform: id, accountID: selected, scope: id == "pdd" ? "驿站包裹" : "") }
             throw error
         }
     }
@@ -588,7 +589,7 @@ enum SyncJSON {
             if priorSource == nil || priorSource?.isEmpty == true ||
                 (!isAggregator(row.source) && isAggregator(priorSource)) {
                 p.source = row.source
-                let names = ["pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
+                let names = ["douyin": "抖音商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
                              "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
                 p.srcApp = SourceApp(id: row.source, name: names[row.source] ?? row.source)
             }
@@ -625,7 +626,7 @@ enum SyncJSON {
                        Parcel.trackingStatus(node.text, reported: node.status) == .picked,
                        let date = TrackMerge.date(node.time) { p.pickedAt = date.timeIntervalSince1970 * 1000 }
                 } else if !p.isDone && !p.isSigned && wasArrived && p.arrivedAt == nil {
-                    p.arrivedAt = Date().timeIntervalSince1970 * 1000
+                    p.arrivedAt = row.arrivalTime ?? Date().timeIntervalSince1970 * 1000
                 }
             }
             if wasArrived { p.eta = nil; p.etaAt = nil }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-const source = fs.readFileSync("App/NativeSettings.swift","utf8");
+const source = fs.readFileSync("App/NativeSettings.swift","utf8").replaceAll("\r\n", "\n");
 const script = source.match(/static let phaseJS = #"""\n([\s\S]*?)\n\s*"""#/)[1];
 const origin = "https://page.cainiao.com";
 const location = {origin, pathname:"/cn-app-web/identity-code/index.html",href:origin+"/cn-app-web/identity-code/index.html#/"};

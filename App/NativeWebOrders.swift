@@ -65,6 +65,7 @@ private struct WebShipment: Decodable {
 }
 @MainActor final class NativeWebAutoSync: ObservableObject {
     static let shared = NativeWebAutoSync()
+    static let platforms = ["jd", "taobao", "pdd", "mistore", "douyin"]
     @Published private(set) var activePlatform: String?
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0
@@ -147,7 +148,7 @@ private struct WebShipment: Decodable {
         let interval = TimeInterval(RefreshPolicy.minutes) * 60
         guard now - UserDefaults.standard.double(forKey: key) >= interval else { return }
         UserDefaults.standard.set(now, forKey: key)
-        for platform in ["jd", "taobao", "pdd"] {
+        for platform in Self.platforms {
             for profile in await ParcelAccounts.authorizedAccounts(for: platform) {
                 _ = await request(platform, accountID: profile.id)
             }
@@ -157,7 +158,7 @@ private struct WebShipment: Decodable {
     @discardableResult
     func request(_ platform: String, force: Bool = false, accountID: String? = nil) async -> Bool {
         guard !foregroundPaused, UIApplication.shared.applicationState == .active,
-              platform == "jd" || platform == "taobao" || platform == "pdd" else { return false }
+              Self.platforms.contains(platform) else { return false }
         let selected = accountID ?? ParcelAccounts.activeID(for: platform)
         let job = platform + "|" + selected
 
@@ -292,12 +293,13 @@ private struct WebShipment: Decodable {
         let retained = activeAccountID.map { accountID in
             ParcelAccounts.canSync("pdd", accountID: accountID) && PddAccountProtection.webAccessAllowed
         } ?? false
-        if retained {
+        if retained, let accountID = activeAccountID {
+            UserDefaults.standard.set(message, forKey: "native.pdd.orders.result." + accountID)
             recordOutcome(platform: "pdd", accountID: activeAccountID, success: succeeded)
         }
         if !succeeded, retained, let accountID = activeAccountID {
             Task { await ParcelNotifications.notifySyncFailure(
-                platform: "pdd", accountID: accountID) }
+                platform: "pdd", accountID: accountID, scope: "购物订单") }
         }
         if succeeded && retained {
             let syncedAt = Date().timeIntervalSince1970
@@ -370,9 +372,9 @@ private struct WebShipment: Decodable {
                 UserDefaults.standard.set(syncedAt,
                                           forKey: "native.sync.success." + platform + "." + accountID)
                 ParcelBackgroundRefresh.scheduleNext()
-                description = "\(platform == "jd" ? "京东" : "淘宝")：识别 \(scoped.count) 件，导入或更新 \(merged) 件。"
+                description = "\(ParcelRunLog.displaySubsystem(platform))：识别 \(scoped.count) 件，导入或更新 \(merged) 件。"
             } else if let failure {
-                description = "\(platform == "jd" ? "京东" : "淘宝")：本轮已保留 \(scoped.count) 件有效物流（合并 \(merged) 件），但仍有订单未完成：" + failure
+                description = "\(ParcelRunLog.displaySubsystem(platform))：本轮已保留 \(scoped.count) 件有效物流（合并 \(merged) 件），但仍有订单未完成：" + failure
                 ParcelRunLog.record(platform, "本轮网页读取未完整结束；已保存的包裹不会回滚")
             } else {
                 description = "同步任务未完成"
@@ -417,6 +419,11 @@ struct NativeWebAutoSyncHost: View {
                                                expectedAccountID: accountID,
                                                expectedSequence: generation)
                             }
+                        }
+                    } else if ShopOrderReader.supports(platform) {
+                        ShopOrderReader(platform: platform, accountID: accountID) { rows, error in
+                            sync.finish(platform, packages: rows, failure: error,
+                                        expectedAccountID: accountID, expectedSequence: generation)
                         }
                     } else {
                         NativeWebOrderReader(
@@ -653,9 +660,16 @@ private struct NativeWebOrderReader: UIViewRepresentable {
           if(Array.isArray(node)){node.slice(0,45).forEach(function(x){scan(x,depth+1)});return}
           var summary=clean(node.wlStateDesc,450);
           var summaryStatus=trackingStatus(summary);
-          var mail=clean(node.carriageId||node.waybillCode||node.mailNo,40);
+          var carriers=Array.isArray(node.carrierInfos)?node.carrierInfos:[];
+          var carrier=carriers.length===1&&carriers[0]||{};
+          var mail=clean(node.carriageId||node.waybillCode||node.mailNo||node.waybillNumber||carrier.waybillNumber,40);
+          var spot=node.virtualNumberInfo||{};
           var identifiedStatus=summaryStatus&&/^[A-Za-z0-9-]{8,40}$/.test(mail);
           var traces=Array.isArray(node.tracePointVOList)?node.tracePointVOList:[];
+          if(!traces.length&&/^[A-Za-z0-9-]{8,40}$/.test(mail)&&Array.isArray(node.orderMessageList)){
+            traces=node.orderMessageList.filter(function(m){return m&&m.message&&!/收货地址|收件地址|收件人信息/.test(m.message)&&(m.crateTime||m.createTime)})
+              .map(function(m){return {createTime:m.crateTime||m.createTime,wlStateDesc:m.message}});
+          }
           if(traces.length||identifiedStatus){
             var tracks=traces.slice(0,45).map(function(x){
               if(!x||typeof x!=='object')return null;
@@ -674,12 +688,15 @@ private struct NativeWebOrderReader: UIViewRepresentable {
             if(tracks.length||identifiedStatus){
               tracks.sort(function(a,b){return b.time.localeCompare(a.time)});
               var latest=summaryStatus?summary:tracks[0].text;
-              found={mail:mail,company:clean(node.carrier,50),latest:latest,
+              found={mail:mail,company:clean(node.carrier||carrier.carrierName,50),latest:latest,
                 pickup:pickup(latest),station:station(latest),tracks:tracks,summaryStatus:summaryStatus};
               // Accept explicitly named pickup fields only within this shipment.
-              var explicit=clean(node.pickupCode||node.takeCode||node.pickup_code||node.take_code,30);
+              var explicit=clean(node.pickupCode||node.takeCode||node.pickup_code||node.take_code||node.pickCode,30);
+              if(!explicit&&/^[A-Za-z0-9-]{3,14}$/.test(spot.virtualNumber||'')&&!/^1[3-9][0-9]{9}$/.test(spot.virtualNumber)){
+                explicit=String(spot.virtualNumber);
+              }
               if(/^[A-Za-z0-9][A-Za-z0-9-]{2,19}$/.test(explicit)&&!/^(none|null|undefined|needsms)$/i.test(explicit))found.pickup=explicit;
-              var locationName=clean(node.stationName||node.pickupStationName,80);
+              var locationName=clean(node.stationName||node.pickupStationName||node.idPickSiteAddress||spot.stationName,80);
               if(locationName)found.station=locationName;
               return;
             }
@@ -695,7 +712,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
           var str=typeof raw==='string'?raw:JSON.stringify(raw);
           if(!str||str.length>2097152)return;
           var hasOrders=str.indexOf('"orderList"')>=0;
-          var hasLogs=str.indexOf('"tracePointVOList"')>=0||str.indexOf('"wlStateDesc"')>=0;
+          var hasLogs=str.includes('"orderMessageList"')||str.indexOf('"tracePointVOList"')>=0||str.indexOf('"wlStateDesc"')>=0;
           if(!hasOrders&&!hasLogs)return;
           var root=typeof raw==='string'?JSON.parse(raw):raw;
           if(hasOrders)consume(root);
@@ -1583,18 +1600,23 @@ private struct NativeWebOrderReader: UIViewRepresentable {
           var raw=window.currentUltronData||window.rawData||null, seen={},o=[];
           function add(id,title,status){
             id=String(id||'');
-            if(!/^\d{10,}$/.test(id)||seen[id])return;
-            seen[id]=1;o.push({id:id,title:String(title||'').slice(0,120),status:String(status||''),sku:'',shop:''});
+            if(!/^\d{10,}$/.test(id))return;
+            if(!seen[id]){
+              seen[id]={id:id,title:'',status:'',sku:'',shop:''};
+              o.push(seen[id]);
+            }
+            if(!seen[id].title&&typeof title==='string')seen[id].title=title.slice(0,120);
+            if(!seen[id].status&&typeof status==='string')seen[id].status=status;
           }
           var visited=new WeakSet(),nodes=0;
           function walk(v,d){
             if(!v||typeof v!=='object'||d>16||nodes++>20000||visited.has(v))return;
             visited.add(v);
-            var id=v.bizOrderId||v.orderId;
-            if(id) add(id,v.itemTitle||v.title||'',v.statusDesc||v.status||'');
+            var id=v.bizOrderId||v.biz_order_id||v.orderId||v.order_id;
+            if(id) add(id,v.itemTitle||v.item_title||v.title||'',v.statusDesc||v.status_desc||v.status||'');
             Object.keys(v).slice(0,100).forEach(function(k){walk(v[k],d+1)});
           }
-          try{walk(raw,0)}catch(e){}
+          try{walk(raw,0);walk(window.rawData,0)}catch(e){}
           try{
             var blob=JSON.stringify(raw)||'';
             var re=/(?:bizOrderId=|"orderId"\s*:\s*"?|"bizOrderId"\s*:\s*"?)(\d{10,})/g,m;
@@ -1660,8 +1682,8 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         (function(){
           var html=document.documentElement&&document.documentElement.outerHTML||'';
           function g(re){var m=html.match(re);return m?m[1]:''}
-          var mail=g(/"mailNo":"([A-Za-z0-9-]{8,})"/);
-          var company=g(/"logisticCompany":\{[^}]*?"name":"([^"]+)"/);
+          var mail=g(/"(?:mailNo|mail_no)":"([A-Za-z0-9-]{8,})"/);
+          var company=g(/"(?:logisticCompany|logistic_company)":\{[^}]*?"name":"([^"]+)"/);
           var station=g(/"LASTONE_TRACE_CODING":\{[^}]*?"address":"([^"]+)"/);
           var code=g(/"(?:pickupCode|takeCode|pickup_code|take_code)":"([A-Za-z0-9-]{3,20})"/);
           var tracks=[],at=html.indexOf('"multiStage":[');

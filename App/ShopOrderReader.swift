@@ -1,0 +1,264 @@
+import SwiftUI
+import WebKit
+
+struct ShopSyncStatus: View {
+    @AppStorage private var message: String
+
+    init(platform: String, accountID: String) {
+        _message = AppStorage(wrappedValue: "", "native.sync.result." + platform + "." + accountID)
+    }
+
+    var body: some View {
+        if !message.isEmpty {
+            Text(message).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The browser owns all credentials. Only normalized shipment fields leave the web view.
+struct ShopOrderReader: UIViewRepresentable {
+    let platform: String
+    let accountID: String
+    let completion: ([NativeSyncParcel], String?) -> Void
+
+    static func supports(_ id: String) -> Bool { id == "mistore" || id == "douyin" }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = ParcelAccounts.webStore(for: platform, accountID: accountID)
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        let address = platform == "mistore" ? "https://m.mi.com/order/list" : "https://www.douyin.com/"
+        view.load(URLRequest(url: URL(string: address)!))
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.finished = true
+        view.navigationDelegate = nil
+        view.stopLoading()
+    }
+
+    private struct Shipment: Decodable {
+        let id, mail, title, company, status, code, station: String
+        let tracks: [TrackNode]
+    }
+    private struct Output: Decodable {
+        let rows: [Shipment]
+        let error: String?
+        let cursor: Int
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        let reader: ShopOrderReader
+        var finished = false
+        private var reading = false
+        init(_ reader: ShopOrderReader) { self.reader = reader }
+
+        private func end(_ rows: [NativeSyncParcel], _ error: String?) {
+            guard !finished else { return }
+            finished = true
+            reader.completion(rows, error)
+        }
+
+        func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as NSError).code != NSURLErrorCancelled { end([], "商城网页加载失败，请稍后重试") }
+        }
+        func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            webView(view, didFailProvisionalNavigation: navigation, withError: error)
+        }
+        func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !finished, !reading else { return }
+            let platform = reader.platform
+            let host = platform == "mistore" ? "m.mi.com" : "www.douyin.com"
+            guard let url = view.url, url.scheme == "https", url.host == host,
+                  url.port == nil || url.port == 443, !url.path.contains("login") else {
+                end([], "请重新登录商城或完成安全验证")
+                return
+            }
+            reading = true
+            let key = "native.shop.cursor." + platform + "." + reader.accountID
+            let args: [String: Any] = ["platform": platform, "start": max(0, UserDefaults.standard.integer(forKey: key))]
+            view.callAsyncJavaScript(ShopOrderReader.script, arguments: args, in: nil, in: .defaultClient) { [weak self] result in
+                guard let self, !self.finished else { return }
+                guard case .success(let value) = result, let text = value as? String,
+                      let output = try? JSONDecoder().decode(Output.self, from: Data(text.utf8)) else {
+                    self.end([], "商城订单读取失败，请检查登录状态或稍后重试")
+                    return
+                }
+                let parcels = output.rows.compactMap { row -> NativeSyncParcel? in
+                    guard SyncJSON.isMail(row.mail), row.mail != row.id else { return nil }
+                    var p = NativeSyncParcel(source: platform)
+                    p.accountID = self.reader.accountID
+                    p.orderID = row.id
+                    p.orderStatus = row.status
+                    p.mailNo = row.mail
+                    p.title = row.title
+                    p.company = row.company
+                    p.tracks = TrackMerge.ordered(row.tracks)
+                    p.latest = p.tracks.first?.text ?? row.status
+                    p.code = SyncJSON.pickup(row.code)
+                    p.station = row.station
+                    let status = Parcel.trackingStatus(p.latest)
+                    if status == .picked || status == .delivered || status == .signed { p.code = "" }
+                    p.arrived = !p.code.isEmpty || (row.status == "待取件" && status != .picked && status != .delivered)
+                    if p.arrived { p.summaryStatus = .pending }
+                    return p
+                }
+                guard ParcelAccounts.canSync(platform, accountID: self.reader.accountID) else { return }
+                UserDefaults.standard.set(output.cursor, forKey: key)
+                self.end(parcels, output.error)
+            }
+        }
+    }
+
+    static let script = #"""
+    const mi = platform === 'mistore';
+    const rows = [], orders = new Map(), seen = new Set();
+    let cursor = start, error = null;
+    const output = () => JSON.stringify({rows, cursor, error});
+    const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
+    const list = x => Array.isArray(x) ? x : [];
+    const valid = (s,id) => /^[A-Za-z0-9-]{8,40}$/.test(s) && /[0-9]/.test(s) && s !== id && !/^1[3-9][0-9]{9}$/.test(s);
+    const stop = '请在账号页重新登录或完成商城安全验证';
+    const unavailable = mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
+    if (location.origin !== (mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
+      return JSON.stringify({rows, cursor, error:stop});
+    if (/安全验证|滑块验证|访问过于频繁|请先登录/.test((document.body?.innerText||'').slice(0,1500)))
+      return JSON.stringify({rows, cursor, error:stop});
+
+    async function request(url, options={}) {
+      const controller = new AbortController(), timer = setTimeout(()=>controller.abort(), 8000);
+      try {
+        const response = await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
+        if (response.status===401 || response.status===403) throw stop;
+        if (!response.ok) throw unavailable;
+        // Preserve order IDs beyond JavaScript's safe integer range.
+        const data = JSON.parse((await response.text()).replace(/("(?:order_id|shop_order_id|trackingno|express_sn)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
+        const code = String(data.status_code ?? data.code ?? data.st ?? '0');
+        if (/^(250000002|10001010A|401|403)$/.test(code) || /安全验证|未登录|请.*登录/.test(data.msg||data.status_msg||'')) throw stop;
+        if(code!=='0') throw unavailable;
+        return data;
+      } finally {clearTimeout(timer)}
+    }
+    function miRequest(path, fields) {
+      return request('/v1/miorder/'+path, {method:'POST',headers:{'X-User-Agent':'channel/mishop platform/mishop.m'},
+        body:new URLSearchParams({client_id:'180100031051',channel_id:'',webp:'1',...fields})});
+    }
+    function emit(o, mail, company, tracks, code='', station='') {
+      mail=text(mail).toUpperCase();
+      if(!valid(mail,o.id)||seen.has(mail))return;
+      seen.add(mail);
+      rows.push({id:o.id,mail,company:text(company).slice(0,50),title:text(o.title).slice(0,120),
+        status:o.status,code:/^[A-Za-z0-9-]{3,20}$/.test(code)?code:'',station:text(station).slice(0,100),
+        tracks:tracks.filter(t=>t.text).slice(0,60)});
+    }
+    function step(time, content) {
+      return {time:text(time).slice(0,40),text:text(content).replace(/<[^>]+>/g,'').slice(0,500)};
+    }
+    async function miOrders() {
+      for(let page=1; page<=3; page++){
+        const r=await miRequest('order_list',page===1?{type:''}:{type:'',pageindex:page});
+        const batch=r.data?.list;
+        if(!Array.isArray(batch))throw unavailable;
+        const before=orders.size;
+        for(const o of batch){
+          const id=text(o?.order_id), status=text(o?.order_status_info?.info);
+          if(!/^\d{6,32}$/.test(id)||!status||o.pickup_info?.is_pick_up===true||String(o.pickup_info?.is_pick_up)==='1')continue;
+          orders.set(id,{id,status,title:o.product?.[0]?.product_name});
+        }
+        if(batch.length && !orders.size && !batch.every(o=>o?.pickup_info?.is_pick_up))throw unavailable;
+        if(orders.size===before||r.data.has_more===false||batch.length<10)break;
+      }
+    }
+    function dyOrders(root) {
+      let budget=18000;
+      function walk(x,id,depth){
+        if(depth>15||--budget<0)return;
+        if(typeof x==='string' && /^[\[{]/.test(x) && x.length<500000){
+          try{x=JSON.parse(x)}catch{return}
+        }
+        if(!x || typeof x!=='object')return;
+        const own=text(x.shop_order_id)||text(x.order_id);
+        if(/^\d{16,20}$/.test(own))id=own;
+        if(id&&!orders.has(id))orders.set(id,{id,status:'',title:''});
+        const o=orders.get(id);
+        if(o){
+          if(/^(已取消|已关闭|退款成功)$/.test(text(x.order_status_desc||x.status)))o.closed=true;
+          o.title ||= text(x.product_name||x.goods_name||x.item_title||x.product_title);
+          o.mail ||= text(x.trackingno||x.tracking_no||x.waybill_no||x.express_no||x.logistics_no);
+          o.company ||= text(x.express_company||x.company_name||x.logistics_company);
+          o.word ||= ({2:'待发货',3:'已发货',101:'部分发货',5:'交易成功'})[x.shop_order_status||x.order_status];
+          if(x.logistics?.trackingno)o.way=x.logistics;
+        }
+        for(const [key,v] of Object.entries(x).slice(0,150)){
+          if(o && /status|state|title|text|desc/i.test(key) && /^(已取消|已关闭|退款成功|待发货|部分发货|已发货|待收货|运输中|派送中|待取件|已签收|交易成功|已完成|已收货)$/.test(text(v)))o.status=text(v);
+          if(typeof v==='object'||typeof v==='string'&&/^[\[{]/.test(v))
+            walk(v,key.match(/(?:^|_)(\d{16,20})$/)?.[1]||id,depth+1);
+        }
+      }
+      walk(root,'',0);
+      for(const o of orders.values())o.status ||= o.word||'';
+    }
+    const legacy='https://ec.snssdk.com', suffix='&b_type_new=0&device_id=0&is_outside=1';
+    async function douyinOrders(){
+      try {
+        const body={ex_params:{is_split:'0',is_in_applet:false,is_in_first_applet_page:false,page_type:'YATA_Android',
+          query_type:1,order_list_params:{tab:3,is_first_enter:true},hide_guess_you_like:true,custom_dynamic_params:{}},yata_version:'1.23.9'};
+        dyOrders(await request('https://ec.ecombdapi.com/order/yata/orderListQuery',
+          {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}));
+      }catch(e){if(e===stop)throw stop}
+      if(!orders.size)dyOrders(await request(legacy+'/order/page?tab=delivery&page=0'+suffix));
+      if(!orders.size)throw unavailable;
+    }
+    async function details(o){
+      if(mi){
+        const detail=(await miRequest('order_view',{order_id:o.id})).data;
+        if(!detail||detail.order_id&&text(detail.order_id)!==o.id)throw unavailable;
+        for(const d of list(detail.delivers)){
+          emit(o,d.express_sn,d.express_name,list(d.express_trace).map(t=>step(t.time,t.track)));
+        }
+      }else{
+        let way=o.way;
+        if(!way){
+          try{way=(await request(legacy+'/logistics/ajaxindex?id='+o.id+suffix)).data}
+          catch(e){if(e===stop||!valid(o.mail||'',o.id))throw e}
+        }
+        if(way?.order_id&&text(way.order_id)!==o.id)throw unavailable;
+        if(way?.shop_order_id&&text(way.shop_order_id)!==o.id)throw unavailable;
+        const packs=list(way?.order_section_logistics_list).filter(p=>p.trackingno);
+        for(const pack of packs.length?packs:[way||{}]){
+          const pick=pack.pick_info||{};
+          const events=list(pack.data).map(t=>step(t.ftime||t.time,t.context));
+          if(!events.length&&!packs.length){
+            for(const section of list(way?.order_section_logistics_list))
+              events.push(...list(section.data).map(t=>step(t.ftime||t.time,t.context)));
+          }
+          emit(o,pack.trackingno||o.mail,pack.name||pack.express_company||o.company,
+            events,text(pick.pick_code),pick.pick_site);
+        }
+      }
+    }
+    try {
+      try{await (mi?miOrders():douyinOrders())}
+      catch(e){if(e===stop||!orders.size)throw e;error='后续订单页未能读取'}
+      const active=[...orders.values()].filter(o=>!o.closed&&o.status&&!/取消|关闭|已退款|退款成功|待付|未支付|待发货|等待发货|自提/.test(o.status));
+      const done=o=>/已签收|已收货|交易成功|已完成/.test(o.status);
+      active.sort((a,b)=>Number(done(a))-Number(done(b)));
+      const n=active.length;
+      for(let i=0;i<Math.min(n,6);i++){
+        const order=active[(start+i)%n];
+        try{await details(order)}
+        catch(e){if(e===stop)throw e;error='部分物流详情未能读取'}
+        cursor=(start+i+1)%n;
+      }
+      if(n&&!rows.length)error='已发现订单，但未读取到有效运单号';
+      if(!mi&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
+    }catch(e){error=e===stop?stop:unavailable}
+    return output();
+    """#
+}

@@ -25,4 +25,8 @@ for (const config of [{},{button:{...visible,display:'none'}},{button:{...visibl
 }
 let f=fixture({button:visible});assert.equal(f.run(probe),true);assert.equal(f.clicks(),0);assert.equal(f.run(open),true);assert.equal(f.clicks(),1);
 f=fixture({modal:visible});assert.equal(f.run(probe),true);assert.equal(f.run(open),true);assert.equal(f.clicks(),0);
+f=fixture({button:visible,host:'https://mobile.yangkeduo.com'});
+assert.equal(f.run(probe),true);assert.equal(f.run(open),true);assert.equal(f.clicks(),1);
+f=fixture({button:visible,host:'https://mobile.yangkeduo.com.example.org'});
+assert.equal(f.run(probe),false);assert.equal(f.run(open),false);
 console.log('PASS: PDD official visible QR entry detection');

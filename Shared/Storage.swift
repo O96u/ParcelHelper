@@ -330,6 +330,7 @@ import WidgetKit
             // A confirmed Douyin import retains its small source logo even
             // if a carrier/platform had previously created this shipment.
             existing.srcApp = incoming.srcApp
+            if incoming.retainedLocally == true { existing.retainedLocally = true }
             snapshot.parcels[index] = existing
             persist()
             return true

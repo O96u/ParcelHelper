@@ -144,6 +144,7 @@ import Security
         guard let http = res as? HTTPURLResponse else {
             throw NativeSyncError.badResponse("丰巢没有返回 HTTP 响应")
         }
+        if http.statusCode == 401 && token != nil { return ([:], http) }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NativeSyncError.badResponse("丰巢接口响应异常（\(http.statusCode)）")
         }
@@ -230,16 +231,23 @@ import Security
 
     static func packages(accountID: String? = nil) async throws -> [NativeSyncParcel] {
         guard hasSession(for: accountID) else { throw NativeSyncError.noLogin("请先完成丰巢短信授权") }
+        let token = SecureStore.get("token", accountID: accountID)
         let (result, response) = try await call(
             "/post/mobilePick/queryWaitPick",
             parameters: [.init(name: "channelCode", value: "ANDROID_FC_APP")],
-            token: SecureStore.get("token", accountID: accountID))
-        guard success(result) else {
-            if response.statusCode == 401 { logout(for: accountID); throw NativeSyncError.noLogin("丰巢登录已过期") }
+            token: token)
+        guard token == SecureStore.get("token", accountID: accountID) else { throw CancellationError() }
+        if response.statusCode == 401 {
+            logout(for: accountID)
+            throw NativeSyncError.noLogin("丰巢登录已过期，请重新登录")
+        }
+        guard (200..<300).contains(response.statusCode), success(result) else {
             throw NativeSyncError.unavailable("丰巢查询失败：" + field(result, "msg"))
         }
         let data = result["data"] as? [String: Any] ?? [:]
-        let cabinets = data["cabinets"] as? [[String: Any]] ?? []
+        guard let cabinets = data["cabinets"] as? [[String: Any]] else {
+            throw NativeSyncError.badResponse("丰巢未返回可识别的快递柜列表")
+        }
         var rows: [NativeSyncParcel] = []
         for cabinet in cabinets {
             let address = field(cabinet, "address")
@@ -250,14 +258,25 @@ import Security
                     var p = NativeSyncParcel(source: "fengchao")
                     p.accountID = accountID ?? ParcelAccounts.activeID(for: "fengchao")
                     p.mailNo = field(pkg, "expressId")
-                    p.code = field(pkg, "code")
+                    p.code = SyncJSON.pickup(field(pkg, "code"))
                     p.company = field(pkg, "companyName")
                     p.station = address.isEmpty ? "丰巢快递柜" : address
-                    p.arrived = !p.code.isEmpty
-                    p.latest = "已到柜，待取件"
+                    guard SyncJSON.isMail(p.mailNo) || !p.code.isEmpty else { continue }
+                    let status = field(pkg, "pickStatusDesc")
+                    p.latest = status.isEmpty ? "已到柜，待取件" : status
+                    p.summaryStatus = Parcel.trackingStatus(p.latest) ?? .pending
+                    p.arrived = p.summaryStatus == .pending
+                    if !p.arrived { p.code = "" }
+                    if p.arrived, let date = TrackMerge.date(field(pkg, "sendTm")),
+                       date <= Date(), date.timeIntervalSince1970 > 0 {
+                        p.arrivalTime = date.timeIntervalSince1970 * 1000
+                    }
                     rows.append(p)
                 }
             }
+        }
+        if !cabinets.isEmpty && rows.isEmpty {
+            throw NativeSyncError.badResponse("丰巢返回了柜机信息，但未识别到包裹")
         }
         return rows
     }

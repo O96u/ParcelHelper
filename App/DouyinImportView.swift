@@ -1,13 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// Consumer order authorization is not available yet. Import a Douyin
-/// shipment using a tracking number supplied by the user instead.
+/// Manual fallback for orders the web session cannot read.
 struct DouyinImportView: View {
     @EnvironmentObject private var store: ParcelStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var trackingNumber = ""
+    @State private var pastedOrder: DouyinImportResult?
     @State private var importing = false
     @State private var notice: String?
     @State private var errorMessage: String?
@@ -29,7 +29,7 @@ struct DouyinImportView: View {
                 Label("物流单号导入", systemImage: "shippingbox.and.arrow.backward")
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                Text("从抖音订单的「查看物流」复制运单号即可导入。当前不支持自动读取抖音订单；导入后会显示抖音来源小图标。")
+                Text("从「查看物流」复制运单号或物流详情，点「粘贴」后确认导入。也可在「账号授权 → 抖音商城」登录后同步订单。导入后会显示抖音来源小图标。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -42,12 +42,22 @@ struct DouyinImportView: View {
                         .keyboardType(.asciiCapable)
                         .submitLabel(.done)
                     Button("粘贴") {
-                        trackingNumber = UIPasteboard.general.string ?? ""
+                        let text = UIPasteboard.general.string ?? ""
+                        let parsed = DouyinTextParser.parse(text)
+                        pastedOrder = parsed.trackingNumber.isEmpty ? nil : parsed
+                        trackingNumber = pastedOrder?.trackingNumber ?? text
+                        if !validTrackingNumber {
+                            errorMessage = "未识别到运单号，请复制运单号或包含运单号的物流详情。"
+                        }
                     }
                     .font(.subheadline)
                     .disabled(importing)
                 }
 
+                if let order = pastedOrder, order.trackingNumber.uppercased() == normalizedTrackingNumber {
+                    if !order.title.isEmpty { Text(order.title).font(.subheadline) }
+                    if !order.company.isEmpty { Text(order.company).font(.caption) }
+                }
                 if importing { ProgressView("正在查询物流…") }
 
                 Button(action: importTrackingNumber) {
@@ -89,9 +99,13 @@ struct DouyinImportView: View {
             return
         }
         let mail = normalizedTrackingNumber
-        var parcel = Parcel()
+        let parsed = pastedOrder.flatMap { $0.trackingNumber.uppercased() == mail ? $0 : nil }
+        var parcel = parsed?.asParcel() ?? Parcel()
+        // Never retain the original pasted address or phone number.
+        parcel.smsContent = ""
+        parcel.retainedLocally = true
         parcel.mailNo = mail
-        parcel.userTitle = "抖音商城包裹"
+        if parsed == nil { parcel.userTitle = "抖音商城包裹" }
         parcel.source = "douyin"
         parcel.srcApp = SourceApp(id: "douyin", name: "抖音商城")
         let merged = store.importDouyin(parcel)
@@ -104,8 +118,7 @@ struct DouyinImportView: View {
                 if var saved = store.snapshot.parcels.first(where: {
                     $0.mailNo?.caseInsensitiveCompare(mail) == .orderedSame
                 }) {
-                    if !result.nodes.isEmpty { saved.trackNodes = result.nodes }
-                    if !result.latest.isEmpty { saved.trackLatest = result.latest }
+                    TrackMerge.apply(to: &saved, nodes: result.nodes, summary: result.latest, summaryStatus: result.summaryStatus)
                     if !result.company.isEmpty { saved.trackCompany = result.company }
                     if !result.shipperCode.isEmpty { saved.shipperCode = result.shipperCode }
                     saved.trackUpdatedAt = Date().timeIntervalSince1970 * 1000

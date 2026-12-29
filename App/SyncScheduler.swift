@@ -160,7 +160,7 @@ import SwiftUI
     static func refreshAll() async -> [String] {
         var messages = await NativeHomeRefresh.refresh(force: true)
         var queued = 0
-        for platform in ["taobao", "jd", "pdd"] {
+        for platform in NativeWebAutoSync.platforms {
             for account in await ParcelAccounts.authorizedAccounts(for: platform) {
                 if await NativeWebAutoSync.shared.request(
                     platform, force: true, accountID: account.id) {

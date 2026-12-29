@@ -518,29 +518,31 @@ struct ParcelsHome: View {
     @State private var deleteTarget: Parcel?
     @State private var selectedParcel: Parcel?
 
-    private var counts: [Int] {
-        let rows = store.snapshot.parcels.filter { $0.type == "delivery" }
-        return [rows.count, rows.filter(\.isTransit).count,
-                rows.filter(\.isPending).count,
-                rows.filter { $0.isDone || $0.isSigned }.count,
-                 rows.filter(\.isOtherStatus).count]
-    }
-    private var visible: [Parcel] {
-        store.snapshot.parcels.filter { p in
-            guard p.type == "delivery" else { return false }
-            let state = filter == 0 || (filter == 1 && p.isTransit) ||
-                (filter == 2 && p.isPending) ||
-                (filter == 3 && (p.isDone || p.isSigned)) || (filter == 4 && p.isOtherStatus)
-            let text = [p.title, p.displayCode, p.mailNo ?? "", p.stationText,
-                        p.smsContent, p.trackLatest ?? "", p.trackCompany ?? ""]
-                .joined(separator: " ")
-            return state && (search.isEmpty || text.localizedCaseInsensitiveContains(search))
+    private func listData() -> ([Int], [Parcel]) {
+        var counts = Array(repeating: 0, count: 5)
+        var rows: [(parcel: Parcel, completed: Bool)] = []
+        for p in store.snapshot.parcels where p.type == "delivery" {
+            let group = p.listGroup
+            counts[0] += 1
+            counts[group.rawValue] += 1
+            guard filter == 0 || group.rawValue == filter else { continue }
+            if !search.isEmpty {
+                let text = [p.title, p.displayCode, p.mailNo ?? "", p.stationText,
+                            p.smsContent, p.trackLatest ?? "", p.trackCompany ?? ""]
+                    .joined(separator: " ")
+                guard text.localizedCaseInsensitiveContains(search) else { continue }
+            }
+            rows.append((p, group == .completed))
         }
-        .sorted { (($0.isDone || $0.isSigned) ? 1 : 0, -$0.createdAt) <
-                  (($1.isDone || $1.isSigned) ? 1 : 0, -$1.createdAt) }
+        rows.sort {
+            if $0.completed != $1.completed { return !$0.completed }
+            return $0.parcel.createdAt > $1.parcel.createdAt
+        }
+        return (counts, rows.map { $0.parcel })
     }
 
     var body: some View {
+        let (counts, visible) = listData()
         List {
             Section {
                 VStack(alignment: .leading, spacing: 15) {

@@ -246,7 +246,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     private static func signedText(_ text: String) -> Bool {
         let excluded = ["待签收", "等待签收", "签收中", "未签收", "代签收",
                         "代为签收", "驿站签收", "网点签收", "快递柜签收", "暂存签收"]
-        let signed = ["已签收", "签收成功", "已妥投", "本人签收",
+        let signed = ["已签收", "已送达签收", "签收成功", "已妥投", "本人签收",
                       "收件人签收", "已完成签收", "已送达收件人"]
         if Self.confirmsPersonalSignature(text) { return !Self.isReturn(text) }
         return !Self.isStationArrival(text) && !Self.isReturn(text) &&
@@ -310,6 +310,15 @@ struct Parcel: Codable, Identifiable, Hashable {
             $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
         }) { return .pending }
         return .transit
+    }
+    enum ListGroup: Int { case transit = 1, pending, completed, other }
+    var listGroup: ListGroup {
+        switch lifecycle {
+        case .transit: return .transit
+        case .pending: return .pending
+        case .picked, .signed: return .completed
+        case .closed, .returned, .exception: return .other
+        }
     }
     var isSigned: Bool { lifecycle == .signed }
     var hasDeliveryException: Bool { lifecycle == .returned || lifecycle == .exception }

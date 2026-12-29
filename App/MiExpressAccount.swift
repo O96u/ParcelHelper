@@ -109,6 +109,7 @@ import Security
     }
     static func clearSession() {
         ["token", "user", "phones"].forEach(KeychainData.remove)
+        UserDefaults.standard.removeObject(forKey: "native.mi.detailCursor")
     }
     private static func sha1(_ value: String) -> Data {
         Data(Insecure.SHA1.hash(data: Data(value.utf8)))
@@ -226,12 +227,12 @@ import Security
         items.append(.init(name: "clientSign", value: sign))
         items.append(.init(name: "_userIdNeedEncrypt", value: "true"))
         parts.queryItems = items
-        var final = URLRequest(url: parts.url!, timeoutInterval: 20)
-        final.setValue(header, forHTTPHeaderField: "Cookie")
-        final.setValue(loginUserAgent, forHTTPHeaderField: "User-Agent")
+        var serviceRequest = URLRequest(url: parts.url!, timeoutInterval: 20)
+        serviceRequest.setValue(header, forHTTPHeaderField: "Cookie")
+        serviceRequest.setValue(loginUserAgent, forHTTPHeaderField: "User-Agent")
         let session = URLSession(configuration: .ephemeral, delegate: DoNotFollowRedirect(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (_, tokenResponse) = try await session.data(for: final)
+        let (_, tokenResponse) = try await session.data(for: serviceRequest)
         guard let http = tokenResponse as? HTTPURLResponse else {
             throw NativeSyncError.badResponse("小米 STS 响应异常")
         }
@@ -415,27 +416,43 @@ import Security
 
     static func packages() async throws -> [NativeSyncParcel] {
         let numbers = phones
+        let session = KeychainData.load("token")
         let body: [String: Any] = ["info": ["limit": 29, "phones": numbers,
                                                 "deletedMailNos": [], "modifiedMailNos": []]]
         let root = try await post("/cpa/express/v2/getList", body: body)
         let data = json(root["data"])
         let info = json(data["info"])
-        let list = (data["expressList"] as? [[String: Any]]) ??
-            (info["list"] as? [[String: Any]]) ??
-            (data["list"] as? [[String: Any]]) ?? []
-        var out: [NativeSyncParcel] = []
-        for row in list {
+        guard let list = (data["expressList"] as? [[String: Any]]) ??
+            (info["list"] as? [[String: Any]]) ?? (data["list"] as? [[String: Any]]) else {
+            throw NativeSyncError.badResponse("小米快递未返回可识别的包裹列表")
+        }
+        var seen = Set<String>()
+        let valid = list.filter { row in
             let mail = first(row, ["mailNo", "trackingNumber"])
-            guard mail.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil else { continue }
+            return SyncJSON.isMail(mail) && seen.insert(mail.uppercased()).inserted
+        }
+        guard !valid.isEmpty || list.isEmpty else {
+            throw NativeSyncError.badResponse("小米快递未返回可识别的运单号")
+        }
+        let cursorKey = "native.mi.detailCursor"
+        let count = max(1, valid.count)
+        let start = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % count
+        let limit = min(valid.count, 5)
+        var shipments: [NativeSyncParcel] = []
+        for (index, row) in valid.enumerated() {
+            try Task.checkCancellation()
+            let mail = first(row, ["mailNo", "trackingNumber"])
             var parcel = NativeSyncParcel(source: "mi")
             parcel.mailNo = mail
             parcel.company = first(row, ["cpName", "shippingName"])
-            parcel.code = first(row, ["pickupCode", "code"])
+            parcel.code = SyncJSON.pickup(first(row, ["pickupCode", "code"]))
             parcel.title = first(row, ["productName", "itemTitle"])
             parcel.station = first(row, ["stationName", "address"])
             parcel.latest = first(row, ["stateDesc", "statusDesc"])
             parcel.arrived = !parcel.code.isEmpty
-            if out.count < 5 {
+            let distance = (index + count - start) % count
+            if distance < limit {
+                guard session == KeychainData.load("token"), numbers == phones else { throw CancellationError() }
                 let rawPath = first(row, ["detailPath"])
                 let path = rawPath.hasPrefix("/cpa/express/") ? rawPath : "/cpa/express/v2/query"
                 let b: [String: Any] = ["info": [
@@ -448,14 +465,18 @@ import Security
                     "logisticsUpdateTime": row["logisticsUpdateTime"] ?? NSNull(),
                     "phone": NSNull(), "queryChannel": NSNull(), "channel": "1"
                 ]]
-                if let detail = try? await post(path, body: b) {
+                let detail = try? await post(path, body: b)
+                if let detail {
                     parcel.tracks = traces(detail)
-                    if let latest = parcel.tracks.first?.text, !latest.isEmpty { parcel.latest = latest }
+                    if let latest = TrackMerge.latest(parcel.tracks)?.text, !latest.isEmpty { parcel.latest = latest }
                 }
             }
-            out.append(parcel)
+            shipments.append(parcel)
         }
-        return out
+        try Task.checkCancellation()
+        guard session == KeychainData.load("token"), numbers == phones else { throw CancellationError() }
+        UserDefaults.standard.set((start + limit) % count, forKey: cursorKey)
+        return shipments
     }
 }
 

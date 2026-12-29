@@ -5,6 +5,11 @@ import Foundation
 @main
 struct ParcelModelTests {
     static func main() {
+        var shipment = Parcel()
+        shipment.trackNodes = [TrackNode(time: "12-19 17:01", text: "您的包裹已送达签收，签收地：某超市")]
+        precondition(shipment.isSigned && shipment.listGroup == .completed && !shipment.isDone)
+        precondition(Parcel.trackingStatus("已送达签收，签收地：菜鸟驿站") == .pending)
+        precondition(Parcel.trackingStatus("未签收") == nil)
         var incoming = Parcel()
         precondition(incoming.hasSyncedContentChange(comparedTo: nil),
                      "First import must write")

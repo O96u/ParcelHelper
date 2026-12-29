@@ -45,7 +45,7 @@ struct CourierBrandView: View {
         case "pdd": return ("拼", Color(red: 0.90, green: 0.10, blue: 0.13))
         case "cainiao": return ("菜", Color(red: 0.17, green: 0.48, blue: 0.95))
         case "fengchao": return ("丰", Color(red: 0.93, green: 0.58, blue: 0.06))
-        case "mi": return ("米", Color(red: 1.0, green: 0.42, blue: 0.06))
+        case "mi", "mistore": return ("米", Color(red: 1.0, green: 0.42, blue: 0.06))
         case "kdniao": return ("快", .blue)
         default: return nil
         }
