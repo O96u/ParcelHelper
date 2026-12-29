@@ -109,6 +109,9 @@ import SwiftUI
                     let result = try await NativeParcelSync.run("mi", force: force)
                     ParcelRunLog.record("小米", "发现 \(result.found) 件，合并 \(result.imported) 件")
                     results.append(result.description)
+                } catch let skip as NativeSyncDeferred {
+                    ParcelRunLog.record("小米", "本次未重复请求：" + skip.reason, level: "信息")
+                    if force { results.append("小米：" + skip.reason) }
                 } catch {
                     ParcelRunLog.record("小米", "原生查询失败（详见平台同步结果）")
                     if force { results.append("小米：" + error.localizedDescription) }
@@ -123,17 +126,21 @@ import SwiftUI
             let kind = id == "cainiao" ? "taobao" : id
             let accounts = await ParcelAccounts.authorizedAccounts(for: kind)
             for account in accounts {
+                let scope = id == "pdd" ? "驿站包裹" : "原生接口"
                 do {
                     let result = try await NativeParcelSync.run(id, force: force,
                                                                  accountID: account.id)
-                    ParcelRunLog.record(id, "原生接口：发现 \(result.found) 件，合并 \(result.imported) 件")
+                    ParcelRunLog.record(id, scope + "：发现 \(result.found) 件，合并 \(result.imported) 件")
                     results.append(account.nickname + " · " + result.description)
+                } catch let skip as NativeSyncDeferred {
+                    ParcelRunLog.record(id, scope + "未重复请求：" + skip.reason, level: "信息")
+                    if force { results.append(account.nickname + " · " + scope + "：" + skip.reason) }
                 } catch {
                     if isCancelledRequest(error) {
-                        ParcelRunLog.record(id, "原生接口请求被取消")
+                        ParcelRunLog.record(id, scope + "请求被取消")
                         interrupted.append(id)
                     } else {
-                        ParcelRunLog.record(id, "原生接口失败（详见平台同步结果）")
+                        ParcelRunLog.record(id, scope + "失败（详见平台同步结果）")
                         if force { results.append(account.nickname + "：" + error.localizedDescription) }
                     }
                 }

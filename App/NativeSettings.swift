@@ -228,6 +228,8 @@ struct IdentityDetailPage: View {
     @State private var identityGeneration = 0
     @State private var officialPhase: CainiaoIdentityPhase = .loading
     @State private var cainiaoCertificationUnavailable = false
+    @State private var showingCainiaoPage = false
+    @State private var officialPageFailed = false
     private let blue = Color(red: 0.19, green: 0.49, blue: 0.96)
     private var validCode: String? {
         guard let identity, identity.expiresAt > now, authorized,
@@ -311,12 +313,21 @@ struct IdentityDetailPage: View {
                                 .font(.system(size: 52)).foregroundStyle(.secondary)
                             Text(!authorized ? "请先登录菜鸟账号" : "暂未获取菜鸟出库码")
                                 .font(.headline)
-                            if authorized && cainiaoCertificationUnavailable {
-                                Text("当前网页接口未识别到出库码认证，请暂用菜鸟官方 App。")
+                            if authorized {
+                                Text(officialPhase == .authorizationRequired
+                                     ? "包裹查询已授权，但菜鸟网页提示需要验证。请用上方默认账号在官方页面查看，如有提示请按页内指引操作。"
+                                     : cainiaoCertificationUnavailable
+                                        ? "当前账号的网页会话未获取出库码。请确认默认账号与菜鸟 App 中使用的账号一致。"
+                                        : "菜鸟网页暂未加载出库码，请稍后重试。")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
-                            } else if authorized && officialPhase == .authorizationRequired {
-                                Text("官方网页需要独立验证，暂无法显示。")
+                                Button("打开菜鸟官方页面") {
+                                    officialPageFailed = false
+                                    showingCainiaoPage = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(fetching)
+                                Text("若网页仍未提供出库码，请使用菜鸟官方 App。")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             if !authorized {
@@ -328,7 +339,7 @@ struct IdentityDetailPage: View {
                                 .buttonStyle(.borderedProminent)
                             } else {
                                 Button("重新获取") { Task { await refresh() } }
-                                    .buttonStyle(.borderedProminent)
+                                    .buttonStyle(.bordered)
                                     .disabled(fetching)
                             }
                         }
@@ -461,7 +472,34 @@ struct IdentityDetailPage: View {
                 }.disabled(fetching)
             }
         }
-        .task { await refresh() }
+        .sheet(isPresented: $showingCainiaoPage, onDismiss: {
+            Task { await refresh() }
+        }) {
+            NavigationStack {
+                VStack(spacing: 8) {
+                    if officialPageFailed {
+                        Text("网页加载失败或跳转受限，请使用菜鸟官方 App。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if identityAccountID == ParcelAccounts.activeID(for: "cainiao"),
+                       identityGeneration == ParcelAccounts.syncGeneration(identityAccountID),
+                       ParcelAccounts.canSync("cainiao", accountID: identityAccountID) {
+                        CainiaoOfficialIdentityWebView(accountID: identityAccountID, interactive: true) { phase in
+                            officialPageFailed = phase == .failed || phase == .authorizationRequired
+                        }
+                    } else {
+                        Text("默认账号已变更，请关闭后重新获取。")
+                    }
+                }
+                .navigationTitle("菜鸟官方页面")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("关闭并刷新") { showingCainiaoPage = false }
+                    }
+                }
+            }
+        }
         .onAppear { Task { await refresh() } }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -488,7 +526,7 @@ struct IdentityDetailPage: View {
         } message: { Text(notice ?? "") }
     }
     @MainActor private func refresh() async {
-        guard !fetching else { return }
+        guard !fetching, !showingCainiaoPage else { return }
         let requestedAccountID = ParcelAccounts.activeID(for: platform)
         if platform == "cainiao" {
             cainiaoOfficialFallback = false
@@ -585,17 +623,18 @@ struct IdentityDetailPage: View {
     }
 }
 
-// The identity screen never performs login, verification or account binding.
+// The automatic preview is read-only. Interactive verification stays in the official page.
 enum CainiaoIdentityPhase: String {
     case loading, ready, authorizationRequired, failed
 }
 
 private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
     let accountID: String
+    var interactive = false
     let onPhase: (CainiaoIdentityPhase) -> Void
     private static let entry = URL(string: "https://page.cainiao.com/cn-app-web/identity-code/index.html#/")!
 
-    func makeCoordinator() -> Coordinator { Coordinator(onPhase: onPhase) }
+    func makeCoordinator() -> Coordinator { Coordinator(interactive: interactive, onPhase: onPhase) }
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = ParcelAccounts.websiteDataStore(for: accountID)
@@ -603,10 +642,14 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
-        web.isUserInteractionEnabled = false
+        if interactive {
+            ParcelRunLog.record("菜鸟身份码", "用户打开官方验证页面")
+        } else {
+            web.isUserInteractionEnabled = false
+            ParcelRunLog.record("菜鸟身份码", "开始官方 H5 只读检查")
+            context.coordinator.start(web)
+        }
         web.load(URLRequest(url: Self.entry, cachePolicy: .reloadIgnoringLocalCacheData))
-        ParcelRunLog.record("菜鸟身份码", "开始官方 H5 只读检查")
-        context.coordinator.start(web)
         return web
     }
     func updateUIView(_ web: WKWebView, context: Context) {
@@ -672,7 +715,9 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         private var stopped = false
         private var epoch = 0
 
-        init(onPhase: @escaping (CainiaoIdentityPhase) -> Void) {
+        private let interactive: Bool
+        init(interactive: Bool, onPhase: @escaping (CainiaoIdentityPhase) -> Void) {
+            self.interactive = interactive
             self.onPhase = onPhase
         }
         func stop() {
@@ -684,6 +729,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             guard !stopped, phase != next else { return }
             phase = next
             onPhase(next)
+            if interactive { return }
             if next == .ready {
                 ParcelRunLog.record("菜鸟身份码", "官方条形码已就绪")
             } else if next == .authorizationRequired || next == .failed {
@@ -730,6 +776,10 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
         private func officialEntry(_ url: URL?) -> Bool {
             guard let url, url.scheme?.lowercased() == "https",
                   url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return false }
+            if interactive {
+                return ["page.cainiao.com", "login.taobao.com", "login.m.taobao.com",
+                        "passport.cainiao.com", "login.cainiao.com"].contains(url.host?.lowercased() ?? "")
+            }
             return url.host?.lowercased() == "page.cainiao.com" &&
                 url.path == "/cn-app-web/identity-code/index.html"
         }
@@ -751,7 +801,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             }
             let allowed = officialEntry(action.request.url)
             decisionHandler(allowed ? .allow : .cancel)
-            if !allowed { report(.authorizationRequired) }
+            if !allowed { report(interactive ? .failed : .authorizationRequired) }
         }
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -760,7 +810,7 @@ private struct CainiaoOfficialIdentityWebView: UIViewRepresentable {
             let status = (response.response as? HTTPURLResponse)?.statusCode
             ParcelRunLog.record("菜鸟身份码", "H5 主页面 HTTP \(status.map { String($0) } ?? "未知")，\(allowed ? "允许" : "已拦截")")
             decisionHandler(allowed ? .allow : .cancel)
-            if !allowed { report(.authorizationRequired) }
+            if !allowed { report(interactive ? .failed : .authorizationRequired) }
         }
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }

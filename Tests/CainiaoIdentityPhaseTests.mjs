@@ -33,4 +33,6 @@ assert.ok(!accounts.includes("cainiaoIdentityAccount"));
 assert.ok(source.includes("web.isUserInteractionEnabled = false"));
 assert.ok(!source.includes("case loading, ready, taobaoReady"));
 assert.ok(source.includes("cainiaoCertificationUnavailable"));
+assert.ok(source.includes("CainiaoOfficialIdentityWebView(accountID: identityAccountID, interactive: true)"));
+assert.match(source,/if interactive \{[^{}]*\} else \{[^{}]*context\.coordinator\.start\(web\)/);
 console.log("PASS: Cainiao identity display phases and authentication isolation");

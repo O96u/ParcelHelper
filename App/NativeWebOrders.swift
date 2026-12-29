@@ -107,11 +107,12 @@ private struct WebShipment: Decodable {
         }
         // Invalidate all callbacks belonging to the suspended WebKit reader.
         sequence += 1
+        let capturedCount = partialPackages.count
         partialPackages = []
         activePlatform = nil
         activeAccountID = nil
         isRunning = false
-        ParcelRunLog.record(platform, "应用进入后台，暂停网页读取；已捕获的有效结果保留，回到前台继续")
+        ParcelRunLog.record(platform, "进入后台前已捕获 \(capturedCount) 件，回到前台后重新读取订单页")
     }
 
     func resumeForeground() {
@@ -195,6 +196,7 @@ private struct WebShipment: Decodable {
         if (activePlatform == platform && activeAccountID == selected) ||
             pending.contains(job) {
             queueDecisions[job] = "订单同步任务已在队列中"
+            if force { ParcelRunLog.record(platform, "购物订单正在读取或排队，本次不重复启动") }
             return true
         }
         let manualKey = "native.web.manual.lastAt." + platform + "." + selected
@@ -235,7 +237,7 @@ private struct WebShipment: Decodable {
             return
         }
         partialPackages.append(parcel)
-        ParcelRunLog.record(platform, "已暂存第 \(partialPackages.count) 件有效订单物流；整轮超时仍会导入")
+        ParcelRunLog.record(platform, "已暂存第 \(partialPackages.count) 件有效订单物流", level: "信息")
     }
 
     private func startNext() {
@@ -294,6 +296,7 @@ private struct WebShipment: Decodable {
             ParcelAccounts.canSync("pdd", accountID: accountID) && PddAccountProtection.webAccessAllowed
         } ?? false
         if retained, let accountID = activeAccountID {
+            ParcelRunLog.record("拼多多", message, level: succeeded ? "成功" : "警告")
             UserDefaults.standard.set(message, forKey: "native.pdd.orders.result." + accountID)
             recordOutcome(platform: "pdd", accountID: activeAccountID, success: succeeded)
         }
@@ -407,6 +410,9 @@ struct NativeWebAutoSyncHost: View {
                     if platform == "pdd" {
                         PddOrdersAutoSyncReader(
                             accountID: accountID,
+                            onParcel: { parcel in
+                                sync.checkpoint(parcel, platform: "pdd", accountID: accountID, generation: generation)
+                            },
                             isStillCurrent: {
                                 sync.activePlatform == "pdd" &&
                                 sync.activeAccountID == accountID &&
@@ -926,9 +932,9 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         private var trackingPageSerial = 0
         private var trackingPageTimeout: DispatchWorkItem?
 
-        private func record(_ stage: String) {
+        private func record(_ stage: String, level: String? = nil) {
             let category = platform == "jd" ? "京东网页" : "淘宝网页"
-            Task { @MainActor in ParcelRunLog.record(category, stage) }
+            Task { @MainActor in ParcelRunLog.record(category, stage, level: level) }
         }
 
         init(platform: String, accountID: String?,
@@ -1407,11 +1413,11 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     self.next(webView)
                     return
                 }
-                self.retryTracking(webView, pageVersion: pageVersion)
+                self.retryTracking(webView, pageVersion: pageVersion, parseFailed: true)
             }
         }
 
-        private func retryTracking(_ webView: WKWebView, pageVersion: Int) {
+        private func retryTracking(_ webView: WKWebView, pageVersion: Int, parseFailed: Bool = false) {
             guard !finished, trackingPageSerial == pageVersion else { return }
             if trackingReadAttempts < 2 {
                 trackingReadAttempts += 1
@@ -1423,7 +1429,8 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                 return
             }
             trackingPageTimeout?.cancel()
-            record("第 \(position + 1) 笔：物流页无有效运单号或解析失败（重试后）")
+            record("第 \(position + 1) 笔：重试后" + (parseFailed ? "物流页读取或解析失败" : "未找到完整运单号"),
+                   level: parseFailed ? "错误" : "警告")
             if position < orders.count { preserveJDOrderSummary(orders[position]) }
             missingTracking += 1
             position += 1
@@ -1682,13 +1689,19 @@ private struct NativeWebOrderReader: UIViewRepresentable {
         (function(){
           var html=document.documentElement&&document.documentElement.outerHTML||'';
           function g(re){var m=html.match(re);return m?m[1]:''}
-          var mail=g(/"(?:mailNo|mail_no)":"([A-Za-z0-9-]{8,})"/);
+          var numbers=new Set();
+          function collect(source,re){
+            var m;while((m=re.exec(source))!==null)if(/\d/.test(m[1]))numbers.add(m[1]);
+          }
+          collect(html.replace(/&quot;/g,'"'),/"(?:mailNo|mail_no|waybillNo|waybillNumber|logisticsNo)"\s*:\s*"([A-Za-z0-9-]{8,40})"/gi);
+          if(!numbers.size)collect(document.body&&document.body.innerText||"",/(?:运单号|物流单号|快递单号)[ \t：:]*([A-Za-z0-9-]{8,40})(?=\s|复制|$)/g);
+          var mail=numbers.size===1?Array.from(numbers)[0]:"";
           var company=g(/"(?:logisticCompany|logistic_company)":\{[^}]*?"name":"([^"]+)"/);
           var station=g(/"LASTONE_TRACE_CODING":\{[^}]*?"address":"([^"]+)"/);
           var code=g(/"(?:pickupCode|takeCode|pickup_code|take_code)":"([A-Za-z0-9-]{3,20})"/);
-          var tracks=[],at=html.indexOf('"multiStage":[');
+          var tracks=[],at=html.search(/"multiStage"\s*:\s*\[/);
           if(at>=0){
-            var start=at+'"multiStage":'.length,dep=0,q=false,esc=false,end=-1;
+            var start=html.indexOf('[',at),dep=0,q=false,esc=false,end=-1;
             for(var i=start;i<html.length;i++){
               var c=html[i];
               if(q){if(esc){esc=false;continue}if(c==='\\'){esc=true;continue}if(c==='"')q=false;continue}
@@ -1703,7 +1716,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
               });
             }catch(e){}}
           }
-          return JSON.stringify({mail:mail,company:company,latest:tracks[0]?tracks[0].text:g(/"statusDesc":"([^"]+)"/),pickup:code,station:station,tracks:tracks.slice(0,40)});
+          return JSON.stringify({mail:mail,company:company,latest:tracks[0]?tracks[0].text:g(/"statusDesc"\s*:\s*"([^"]+)"/),pickup:code,station:station,tracks:tracks.slice(0,40)});
         })()
         """#
     }

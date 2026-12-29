@@ -685,7 +685,7 @@ struct ParcelUpdatePage: View {
             let duration = entry.elapsed.map { String(format: " %.1f秒", $0) } ?? ""
             return "[\(stamp)] [\(entry.subsystem)] [\(entry.severity)]" + context + " " + entry.event + duration
         }
-        return (["ParcelHelper \(ParcelUpdateVersions.installed) · 本地运行日志",
+        return (["ParcelHelper \(ParcelUpdateVersions.installedDisplay) · 本地运行日志",
                  "仅包含流程阶段、状态和数量，不包含登录凭据及订单详情。", ""]
                 + lines).joined(separator: "\n")
     }

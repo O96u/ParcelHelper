@@ -10,6 +10,32 @@ struct ParcelModelTests {
         precondition(shipment.isSigned && shipment.listGroup == .completed && !shipment.isDone)
         precondition(Parcel.trackingStatus("已送达签收，签收地：菜鸟驿站") == .pending)
         precondition(Parcel.trackingStatus("未签收") == nil)
+        let stationSignatures = [
+            "【驿站】包裹已签收！如有问题请联系：测试超市，您的快递已经妥投",
+            "【代收点】您的快件已投递，收件人凭取件码在【测试门店 (已签收签收人凭取货码签收)】领取"
+        ]
+        for text in stationSignatures {
+            var stored = Parcel()
+            stored.code = "1-2-345"
+            stored.arrivedAt = 123
+            stored.trackLatest = "包裹已暂存至菜鸟驿站，请取件"
+            stored.trackSummaryStatus = .pending
+            stored.trackNodes = [
+                TrackNode(time: "2026-10-20 15:00:00", text: "已存放至驿站"),
+                TrackNode(time: "2026-10-20 18:00:00", text: text, status: .pending)
+            ]
+            precondition(stored.isSigned && !stored.isPending && !stored.isDone)
+            precondition(stored.listGroup == .completed && stored.displayStatus == "已签收")
+            precondition(!Parcel.isStationArrival(text))
+            precondition(Parcel.trackingStatus(text) == .signed)
+            precondition(Parcel.trackingStatus(text, summary: .pending) == .signed)
+            precondition(Parcel.trackingStatus(text, reported: .picked) == .picked)
+            precondition(Parcel.trackingStatus(text, summary: .returned) == .returned)
+        }
+        for text in ["【驿站】包裹已签收，请凭码取件", "【驿站】包裹已签收，已妥投，请及时领取",
+                     "【代收点】您的快件已暂存，请凭取货码签收"] {
+            precondition(Parcel.trackingStatus(text) == .pending)
+        }
         var incoming = Parcel()
         precondition(incoming.hasSyncedContentChange(comparedTo: nil),
                      "First import must write")

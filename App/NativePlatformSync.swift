@@ -9,6 +9,11 @@ import CryptoKit
 // These are H5 endpoints used by the original project, NOT contracted public
 // third-party APIs. No captcha bypass; failure must never be called success.
 
+struct NativeSyncDeferred: LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
 enum NativeSyncError: LocalizedError {
     case noLogin(String), verify(String), unavailable(String), badResponse(String)
     var errorDescription: String? {
@@ -308,7 +313,7 @@ enum SyncJSON {
         guard id == "mi" || ParcelAccounts.canSync(id, accountID: selected) else { throw CancellationError() }
         let job = id + "|" + selected
         guard activeJobs.insert(job).inserted else {
-            throw NativeSyncError.unavailable("该账号已有同步任务")
+            throw NativeSyncDeferred(reason: "该账号已有同步任务")
         }
         defer { activeJobs.remove(job) }
         let key = "native.sync.at." + id + "." + selected
@@ -316,13 +321,14 @@ enum SyncJSON {
         let failuresKey = "native.sync.failures." + id + "." + selected
         let now = Date().timeIntervalSince1970
         if !force && now < UserDefaults.standard.double(forKey: retryKey) {
-            throw NativeSyncError.unavailable("账号正在等待失败退避，稍后会自动再试")
+            throw NativeSyncDeferred(reason: "账号处于重试等待期，稍后会自动再试")
         }
         let last = UserDefaults.standard.double(forKey: key)
         // Force bypasses retry backoff, not endpoint rate limiting. The old
         // condition unintentionally let a rapid manual tap burst the API.
         if now - last < minGap {
-            throw NativeSyncError.unavailable("请求过于频繁，请 30 秒后再试")
+            let remaining = max(1, Int(ceil(minGap - max(0, now - last))))
+            throw NativeSyncDeferred(reason: "30 秒内已有请求，约 \(remaining) 秒后可重试")
         }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
         do {
@@ -471,6 +477,7 @@ enum SyncJSON {
         // "已签收" can mean an express station signed on behalf of the user.
         // Only unequivocal pickup wording should mark an item as collected.
         if Parcel.confirmsRecipientPickup(text) { return "picked" }
+        if Parcel.confirmsStationSignature(text) { return "signed" }
         if noPickup.contains(where: { text.contains($0) }) { return "transit" }
         if Parcel.isStationArrival(text) || ["凭取件码", "请及时领取"].contains(where: text.contains) { return "arrived" }
         return "transit"
@@ -656,8 +663,8 @@ enum SyncJSON {
             let changes = notificationChanges
             Task { await ParcelNotifications.notifyBatch(changes) }
         }
-        if rows.contains(where: { $0.source == "jd" }) {
-            ParcelRunLog.record("jd", "物流合并结果：新增 \(inserted) 件，更新 \(updated) 件，跳过已完成历史物流 \(historicalSkipped) 件")
+        if let source = rows.first?.source, ["jd", "pdd", "cainiao", "taobao"].contains(source), rows.allSatisfy({ $0.source == source }) {
+            ParcelRunLog.record(source, "物流合并结果：新增 \(inserted) 件，更新 \(updated) 件，跳过已完成历史物流 \(historicalSkipped) 件")
         }
         return changed
     }

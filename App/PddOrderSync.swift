@@ -39,7 +39,7 @@ struct PddOrderSyncPage: View {
                 Text(message).font(.footnote).lineLimit(3)
                 Spacer()
             }.padding(12)
-            PddOrdersWebView(accountID: accountID) { result in
+            PddOrdersWebView(accountID: accountID, checkpoint: { _ in }) { result in
                 busy = false
                 switch result {
                 case .success(let orders, let discovered):
@@ -70,26 +70,28 @@ struct PddOrderSyncPage: View {
         let selected = accountID ?? ParcelAccounts.activeID(for: "pdd")
         guard ParcelAccounts.accounts(for: "pdd")
             .contains(where: { $0.id == selected }) else { return 0 }
-        let incoming = orders.compactMap { order -> NativeSyncParcel? in
-            let mail = order.trackingNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-            let code = order.pickupCode ?? ""
-            guard mail.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
-                    (!code.isEmpty && !(order.station ?? "").isEmpty) else { return nil }
-            var p = NativeSyncParcel(source: "pdd")
-            p.accountID = selected
-            p.orderID = order.orderSn
-            p.orderStatus = order.status
-            p.mailNo = mail
-            p.title = order.title
-            p.company = order.company ?? ""
-            p.station = order.station ?? ""
-            p.code = code
-            p.latest = order.latest ?? order.status
-            p.tracks = order.tracks ?? []
-            p.arrived = !code.isEmpty
-            return p
-        }
+        let incoming = orders.compactMap { shipment($0, selected: selected) }
         return NativeParcelSync.merge(incoming)
+    }
+
+    @MainActor fileprivate static func shipment(_ order: PddDetectedOrder, selected: String) -> NativeSyncParcel? {
+        let mail = order.trackingNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = order.pickupCode ?? ""
+        guard mail.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
+                (!code.isEmpty && !(order.station ?? "").isEmpty) else { return nil }
+        var p = NativeSyncParcel(source: "pdd")
+        p.accountID = selected
+        p.orderID = order.orderSn
+        p.orderStatus = order.status
+        p.mailNo = mail
+        p.title = order.title
+        p.company = order.company ?? ""
+        p.station = order.station ?? ""
+        p.code = code
+        p.latest = order.latest ?? order.status
+        p.tracks = order.tracks ?? []
+        p.arrived = !code.isEmpty
+        return p
     }
 }
 
@@ -97,13 +99,18 @@ struct PddOrderSyncPage: View {
 // the foreground automatic sync. There are no separate parsing paths.
 struct PddOrdersAutoSyncReader: View {
     var accountID: String? = nil
+    var onParcel: (NativeSyncParcel) -> Void = { _ in }
     // A request may finish after the hidden reader timed out or another
     // account's reader replaced it. Ignore all such stale callbacks.
     var isStillCurrent: () -> Bool = { true }
     let onComplete: (String, Bool) -> Void
 
     var body: some View {
-        PddOrdersWebView(accountID: accountID) { result in
+        PddOrdersWebView(accountID: accountID, checkpoint: { order in
+            guard isStillCurrent(), let accountID,
+                  let parcel = PddOrderSyncPage.shipment(order, selected: accountID) else { return }
+            onParcel(parcel)
+        }) { result in
             guard isStillCurrent() else { return }
             switch result {
             case .success(let orders, let discovered):
@@ -116,17 +123,21 @@ struct PddOrdersAutoSyncReader: View {
             case .failure(let reason):
                 onComplete("拼多多购物订单：" + reason, false)
             }
-        } onProgress: { _ in }
+        } onProgress: { progress in
+            guard isStillCurrent() else { return }
+            ParcelRunLog.record("拼多多", progress)
+        }
     }
 }
 
 private struct PddOrdersWebView: UIViewRepresentable {
     var accountID: String? = nil
+    var checkpoint: (PddDetectedOrder) -> Void = { _ in }
     let onResult: (PddSyncResult) -> Void
     let onProgress: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(accountID: accountID ?? ParcelAccounts.activeID(for: "pdd"), onResult: onResult, onProgress: onProgress)
+        Coordinator(accountID: accountID ?? ParcelAccounts.activeID(for: "pdd"), checkpoint: checkpoint, onResult: onResult, onProgress: onProgress)
     }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -178,9 +189,17 @@ private struct PddOrdersWebView: UIViewRepresentable {
         private var finished = false
 
         private let cursorKey: String
-        init(accountID: String, onResult: @escaping (PddSyncResult) -> Void,
+        private let checkpoint: (PddDetectedOrder) -> Void
+        private func capture(_ order: PddDetectedOrder) {
+            enriched.append(order)
+            checkpoint(order)
+        }
+
+        init(accountID: String, checkpoint: @escaping (PddDetectedOrder) -> Void,
+             onResult: @escaping (PddSyncResult) -> Void,
              onProgress: @escaping (String) -> Void) {
             cursorKey = "native.pdd.orderCursor." + accountID
+            self.checkpoint = checkpoint
             self.onResult = onResult
             self.onProgress = onProgress
         }
@@ -194,17 +213,22 @@ private struct PddOrdersWebView: UIViewRepresentable {
             }
         }
 
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+        }
+
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             guard !finished, (error as NSError).code != NSURLErrorCancelled else { return }
             requestID += 1
             if stage == .detail {
+                onProgress("购物订单详情加载失败，继续查询下一笔")
                 if cursor < orders.count, SyncJSON.isMail(orders[cursor].trackingNumber) {
-                    enriched.append(orders[cursor])
+                    capture(orders[cursor])
                 }
                 cursor += 1
                 next(webView)
             } else {
-                conclude(.failure("订单页加载失败：\(error.localizedDescription)"))
+                conclude(.failure("订单页加载失败（错误码 \((error as NSError).code)）"))
             }
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -250,6 +274,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     !$0.status.contains("已完成")
                 }
                 self.discovered = filtered.count
+                self.onProgress("购物订单列表：识别 \(decoded.orders.count) 笔，筛选后 \(filtered.count) 笔，已发货或待收货 \(filtered.filter { $0.shipped }.count) 笔")
                 if decoded.partial {
                     ParcelRunLog.record("拼多多", "后续订单页未读取完整，保留已发现的订单")
                 }
@@ -298,7 +323,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 return
             }
             let order = orders[cursor]
-            onProgress("拼多多：正在查询 \(cursor + 1)/\(orders.count) 笔订单的物流详情")
+            onProgress("购物订单：正在查询 \(cursor + 1)/\(orders.count) 笔订单的物流详情")
             let sn = order.orderSn
             guard sn.range(of: #"^\d{6,}-?\d{6,}$"#, options: .regularExpression) != nil else {
                 cursor += 1; next(view); return
@@ -344,7 +369,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                         }
                     } else if detail.mailNo.isEmpty || p.trackingNumber != self.orders[index].trackingNumber {
                         // Only retain the verified split number if the page showed another route.
-                        self.enriched.append(self.orders[index])
+                        self.capture(self.orders[index])
                         self.cursor += 1
                         self.next(view)
                         return
@@ -357,7 +382,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 }
                 if p.trackingNumber.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
                     (!(p.pickupCode ?? "").isEmpty && !(p.station ?? "").isEmpty) {
-                    self.enriched.append(p)
+                    self.capture(p)
                 }
                 self.cursor += 1
                 self.next(view)

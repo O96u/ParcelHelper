@@ -218,7 +218,8 @@ struct Parcel: Codable, Identifiable, Hashable {
     fileprivate func canUseStationSummary(_ node: TrackNode?) -> Bool {
         if let status = node?.status, status != .signed && status != .pending { return false }
         let text = node?.text ?? ""
-        return !Self.confirmsFinalDelivery(text) && !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
+        return !Self.confirmsStationSignature(text) && !Self.confirmsFinalDelivery(text) &&
+            !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
     var currentTrackingStatus: TrackingStatus? {
@@ -263,7 +264,22 @@ struct Parcel: Codable, Identifiable, Hashable {
         guard !["未签收", "待签收", "等待签收", "签收失败", "签收方式非本人"].contains(where: value.contains) else { return false }
         return ["签收方式【本人】", "签收方式[本人]", "签收方式：本人", "签收方式:本人", "签收方式为本人", "已由本人签收", "已派送至本人", "已派送至收件人"].contains(where: value.contains)
     }
+    // A station name can survive in the final signature event. A generic
+    // station handoff or an instruction to collect is not sufficient.
+    static func confirmsStationSignature(_ text: String) -> Bool {
+        guard text.contains("已签收") else { return false }
+        let value = text.replacingOccurrences(of: " ", with: "")
+        let codeSigned = value.contains("已签收签收人凭取货码签收") ||
+            value.contains("已签收签收人凭取件码签收")
+        let delivered = value.contains("包裹已签收") &&
+            (value.contains("已经妥投") || value.contains("已妥投"))
+        guard codeSigned || delivered else { return false }
+        return !["代签收", "代为签收", "驿站已签收", "待取件", "待领取", "请取件",
+                 "请凭", "请及时领取", "尚未领取", "未取件", "签收失败", "未妥投", "拒收", "物流异常", "派送异常", "配送异常"]
+            .contains(where: value.contains) && !isReturn(value)
+    }
     static func isStationArrival(_ text: String) -> Bool {
+        if confirmsStationSignature(text) { return false }
         let station = ["驿站", "代收点", "快递柜", "自提点", "自提柜", "取件点"]
         let handoff = ["已派送至", "派送成功", "已签收", "代签收", "代为签收", "驿站签收", "快递柜签收", "已送达", "已到达", "已放入", "已存放", "已入库", "已暂存", "已代收", "待取件", "请取件", "送达代收点"]
         return !isReturn(text) && !confirmsRecipientPickup(text) && !confirmsPersonalSignature(text) &&
@@ -281,12 +297,16 @@ struct Parcel: Codable, Identifiable, Hashable {
         }
         // A generic signature code can include station handoffs. Use the
         // event details to distinguish them when no specific code is present.
-        if let status, status != .signed { return status }
+        if let status, status != .signed {
+            if status == .pending && confirmsStationSignature(text) { return .signed }
+            return status
+        }
         if isReturn(text) { return .returned }
         if ["拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) {
             return .exception
         }
         if confirmsRecipientPickup(text) { return .picked }
+        if confirmsStationSignature(text) { return .signed }
         if isStationArrival(text) { return .pending }
         if confirmsFinalDelivery(text), signedText(text) { return .delivered }
         return status ?? summary ?? (signedText(text) ? .signed : nil)
