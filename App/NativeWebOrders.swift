@@ -69,7 +69,8 @@ private struct WebShipment: Decodable {
     @Published private(set) var activePlatform: String?
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0
-    private var pending: [String] = []
+    @Published private var pending: [String] = []
+    private var activeAutomatic = false
     private var foregroundPaused = false
     private var isRunning = false
     private var timeoutTask: Task<Void, Never>?
@@ -79,7 +80,8 @@ private struct WebShipment: Decodable {
     private var partialPackages: [NativeSyncParcel] = []
     func cancelAccount(_ accountID: String) {
         pending.removeAll { $0.hasSuffix("|" + accountID) }
-        guard activeAccountID == accountID else { return }
+        automatic = automatic.filter { !$0.hasSuffix("|" + accountID) }
+        guard activeAccountID == accountID else { SyncProgress.shared.finishIfIdle(); return }
         timeoutTask?.cancel()
         timeoutTask = nil
         sequence += 1
@@ -103,7 +105,10 @@ private struct WebShipment: Decodable {
             var captured = partialPackages
             for index in captured.indices { captured[index].accountID = accountID }
             if !captured.isEmpty { _ = NativeParcelSync.merge(captured, notifyNewArrival: false) }
-            if !pending.contains(job) { pending.insert(job, at: 0) }
+            if !activeAutomatic || RefreshPolicy.mode != .manual {
+                if activeAutomatic { automatic.insert(job) }
+                if !pending.contains(job) { pending.insert(job, at: 0) }
+            }
         }
         // Invalidate all callbacks belonging to the suspended WebKit reader.
         sequence += 1
@@ -142,18 +147,28 @@ private struct WebShipment: Decodable {
     func refreshAvailable() async {
         guard !foregroundPaused, UIApplication.shared.applicationState == .active else { return }
         startNext()
-        // Foreground timer checks once a minute, but reading WebKit cookies
-        // for every account each minute is unnecessary and power-hungry.
-        let now = Date().timeIntervalSince1970
-        let key = "native.web.autosync.lastSweep"
-        let interval = TimeInterval(RefreshPolicy.minutes) * 60
-        guard now - UserDefaults.standard.double(forKey: key) >= interval else { return }
-        UserDefaults.standard.set(now, forKey: key)
+        guard RefreshPolicy.mode != .manual, ForegroundPolicy.due(lastSweep, after: 295) else { return }
+        lastSweep = Date().timeIntervalSince1970
         for platform in Self.platforms {
-            for profile in await ParcelAccounts.authorizedAccounts(for: platform) {
+            if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
+            if platform == "taobao" && UserDefaults.standard.object(forKey: "native.platform.enabled.taobao") as? Bool == false { continue }
+            for profile in ParcelAccounts.accounts(for: platform) {
+                let key = "native.web.autosync.at." + platform + "." + profile.id
+                guard ForegroundPolicy.due(UserDefaults.standard.double(forKey: key),
+                    after: ForegroundPolicy.interval(platform, account: profile.id, web: true)) else { continue }
                 _ = await request(platform, accountID: profile.id)
             }
         }
+    }
+
+    private var lastSweep: TimeInterval = 0
+    private var automatic = Set<String>()
+    var remaining: Int { pending.count + (activePlatform == nil ? 0 : 1) }
+
+    func removeAutomaticJobs() {
+        pending.removeAll { automatic.contains($0) }
+        automatic.removeAll()
+        SyncProgress.shared.finishIfIdle()
     }
 
     @discardableResult
@@ -188,31 +203,35 @@ private struct WebShipment: Decodable {
               ParcelAccounts.syncGeneration(selected) == generation,
               !foregroundPaused, UIApplication.shared.applicationState == .active else {
             queueDecisions[job] = "当前账号网页登录会话失效，请重新登录"
-            ParcelRunLog.record(platform, "未排队：当前账号网页登录会话无效")
+            if force { ParcelRunLog.record(platform, "未排队：当前账号网页登录会话无效") }
             return false
         }
         let key = "native.web.autosync.at." + platform + "." + selected
         let now = Date().timeIntervalSince1970
         if (activePlatform == platform && activeAccountID == selected) ||
             pending.contains(job) {
+            if force {
+                automatic.remove(job)
+                if activePlatform == platform && activeAccountID == selected { activeAutomatic = false }
+            }
             queueDecisions[job] = "订单同步任务已在队列中"
             if force { ParcelRunLog.record(platform, "购物订单正在读取或排队，本次不重复启动") }
             return true
         }
-        let manualKey = "native.web.manual.lastAt." + platform + "." + selected
-        if force && now - UserDefaults.standard.double(forKey: manualKey) < 30 {
-            let remaining = Int(ceil(30 - (now - UserDefaults.standard.double(forKey: manualKey))))
+        let elapsed = now - UserDefaults.standard.double(forKey: key)
+        if force && elapsed >= 0 && elapsed < 30 {
+            let remaining = Int(ceil(30 - elapsed))
             queueDecisions[job] = "30 秒防重复：约 \(max(1, remaining)) 秒后可重试"
             ParcelRunLog.record(platform, "手动同步防重复：30 秒内已有请求")
             return false
         }
-        let interval = TimeInterval(RefreshPolicy.minutes) * 60
-        if !force && now - UserDefaults.standard.double(forKey: key) < interval {
+        if !force && !ForegroundPolicy.due(UserDefaults.standard.double(forKey: key),
+            after: ForegroundPolicy.interval(platform, account: selected, web: true)) {
             queueDecisions[job] = "未达到前台自动刷新间隔"
             return false
         }
         UserDefaults.standard.set(now, forKey: key)
-        if force { UserDefaults.standard.set(now, forKey: manualKey) }
+        if !force { automatic.insert(job) }
         pending.append(job)
         queueDecisions[job] = "已加入网页同步队列，结果稍后写入包裹"
         ParcelRunLog.record(platform, force ? "手动同步已加入队列" : "前台自动同步已加入队列")
@@ -241,11 +260,17 @@ private struct WebShipment: Decodable {
     }
 
     private func startNext() {
+        SyncProgress.shared.finishIfIdle()
         guard !foregroundPaused, UIApplication.shared.applicationState == .active,
               activePlatform == nil, !pending.isEmpty else { return }
         let job = pending.removeFirst().components(separatedBy: "|")
         guard job.count == 2 else { startNext(); return }
         let platform = job[0], accountID = job[1]
+        activeAutomatic = automatic.remove(job.joined(separator: "|")) != nil
+        if activeAutomatic && RefreshPolicy.mode == .manual {
+            startNext()
+            return
+        }
         // A queued job must never revive a profile removed during a previous
         // WebKit task. Skip it without creating another WKWebsiteDataStore.
         guard ParcelAccounts.canSync(platform, accountID: accountID) else {
@@ -312,8 +337,12 @@ private struct WebShipment: Decodable {
             if let accountID = activeAccountID {
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success.pdd." + accountID)
             }
-            ParcelStore.shared.persist()
+            ParcelStore.shared.publishWidgetTimestamp()
             ParcelBackgroundRefresh.scheduleNext()
+        }
+        if retained {
+            SyncProgress.shared.outcome(succeeded)
+            SyncProgress.shared.show(message)
         }
         UserDefaults.standard.set(message, forKey: "native.sync.result.pdd")
         if let accountID = activeAccountID {
@@ -369,7 +398,7 @@ private struct WebShipment: Decodable {
                 "：读取有效物流 \(scoped.count) 件，新增或更新 \(merged) 件" +
                 (failure == nil ? "；已完成或重复包裹不会作为新件导入" : "；已保留有效结果"))
             if failure == nil {
-                if merged == 0 { ParcelStore.shared.persist() }
+                if merged == 0 { ParcelStore.shared.publishWidgetTimestamp() }
                 UserDefaults.standard.set(true, forKey: baselineKey)
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + platform)
                 UserDefaults.standard.set(syncedAt,
@@ -384,6 +413,8 @@ private struct WebShipment: Decodable {
             }
         }
         partialPackages = []
+        SyncProgress.shared.outcome(retained && failure == nil)
+        SyncProgress.shared.show(description)
         UserDefaults.standard.set(description, forKey: "native.sync.result." + platform)
         if let accountID = activeAccountID {
             UserDefaults.standard.set(description, forKey: "native.sync.result." + platform + "." + accountID)

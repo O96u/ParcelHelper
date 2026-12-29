@@ -437,7 +437,6 @@ struct PickupHome: View {
         .sheet(isPresented: $batchPickup) {
             NavigationStack { BatchPickupPage() }
         }
-        .task { _ = await NativeHomeRefresh.refresh() }
         .alert("同步结果", isPresented: Binding(
             get: { refreshNotice != nil },
             set: { if !$0 { refreshNotice = nil } })) {
@@ -512,9 +511,7 @@ struct ParcelsHome: View {
     @State private var search = ""
     @State private var searchExpanded = false
     @FocusState private var searchFocused: Bool
-    @State private var finding = false
     @State private var importing = false
-    @State private var batchImport = false
     @State private var deleteTarget: Parcel?
     @State private var selectedParcel: Parcel?
 
@@ -688,27 +685,22 @@ struct ParcelsHome: View {
                 }
                 .accessibilityLabel(searchExpanded ? "收起搜索" : "搜索包裹")
                 Button { importing = true } label: {
-                    Image(systemName: "square.and.arrow.down")
-                }
-                .accessibilityLabel("导入包裹")
-                Menu {
-                    Button("添加运单", systemImage: "plus") { finding = true }
-                    Button("批量导入运单", systemImage: "list.bullet") { batchImport = true }
-                } label: {
                     Image(systemName: "plus")
                 }
-                .accessibilityLabel("添加包裹")
+                .accessibilityLabel("添加与同步包裹")
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { SyncStatusStrip() }
         .refreshable { _ = await ParcelManualSync.refreshAll() }
-        .sheet(isPresented: $finding) {
-            NavigationStack { NativeTrackSearchPage() }
-        }
         .sheet(isPresented: $importing) {
-            NavigationStack { PlatformsHome() }
-        }
-        .sheet(isPresented: $batchImport) {
-            NavigationStack { BatchWaybillPage() }
+            NavigationStack {
+                PlatformsHome()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { importing = false }
+                        }
+                    }
+            }
         }
         .navigationDestination(item: $selectedParcel) { target in
             ParcelDetail(parcelID: target.uuid)
@@ -1019,7 +1011,7 @@ struct ParcelDetail: View {
             do {
                 let latest=try await NativeTracking.lookup(mail,source:p.source ?? p.srcApp?.id,
                     shipperCode:p.shipperCode ?? "",phone:NativeTracking.phone(for: mail),
-                    accountIDs:p.linkedAccounts ?? [],
+                    accountIDs: p.trackingAccountIDs,
                     newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) })
                 guard !Task.isCancelled, var current=store.snapshot.parcels.first(where:{
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])
@@ -1516,6 +1508,8 @@ struct SettingsHome: View {
                 settingsGroup {
                     nativeRow("快捷指令与自动化", "bolt.fill", PH.orange) { ShortcutsSettingsPage() }
                     Divider().padding(.leading, 58)
+                    nativeRow("取件状态关键词", "text.magnifyingglass", .blue) { PickupKeywordSettings() }
+                    Divider().padding(.leading, 58)
                     nativeRow("驿站管理", "building.2.fill", .cyan) { StationsHome() }
                     Divider().padding(.leading, 58)
                     nativeRow("身份码", "qrcode", .blue) { IdentitySettingsPage() }
@@ -1931,52 +1925,188 @@ struct StationEditor: View {
         dismiss()
     }
 }
-struct PlatformsHome: View {
-    private let platforms: [(String, String, String)] = [
-        ("淘宝", "taobao", "bag"),
-        ("京东", "jd", "shippingbox"),
-        ("拼多多", "pdd", "cart"),
-        ("抖音商城", "douyin", "play.rectangle"),
-        ("菜鸟", "cainiao", "shippingbox.fill"),
-        ("丰巢", "fengchao", "square.grid.2x2"),
-        ("小米", "xiaomi", "cube.box")
-    ]
+private struct SyncStatusStrip: View {
+    @ObservedObject private var progress = SyncProgress.shared
+    @ObservedObject private var web = NativeWebAutoSync.shared
     var body: some View {
-        List {
-            Section {
-                Label("抖音提供打开官网、返回自动识别剪贴板的快速导入；其他平台可手动粘贴物流文字。自动读取完整订单需要对应平台开放授权。", systemImage: "info.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+        let running = !progress.native.isEmpty || web.remaining > 0
+        if running || !progress.summary.isEmpty {
+            HStack(spacing: 10) {
+                if running { ProgressView().controlSize(.small) }
+                VStack(alignment: .leading, spacing: 3) {
+                    if !progress.native.isEmpty { Text(progress.native) }
+                    if web.remaining > 0 {
+                        let title = web.activePlatform.map { ParcelRunLog.displaySubsystem($0) } ?? "网页订单"
+                        Text("\(title) · 还有 \(web.remaining) 个网页任务")
+                    }
+                    if !running { Text(progress.summary).lineLimit(3) }
+                }
+                .font(.footnote)
+                Spacer(minLength: 0)
             }
-            Section("物流导入") {
-                ForEach(platforms, id: \.1) { item in
-                    NavigationLink {
-                        if item.1 == "douyin" {
-                            DouyinImportView()
-                        } else {
-                            PlatformImportView(platformName: item.0, platformID: item.1)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: item.2).frame(width: 28).foregroundStyle(accent)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.0)
-                                Text("粘贴物流详情 · 识别运单/取件码")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
+            .padding(.horizontal).padding(.vertical, 9)
+            .background(.regularMaterial)
+        }
+    }
+}
+
+struct PlatformsHome: View {
+    @State private var sessions: [String: [String]] = [:]
+    @State private var loaded = false
+    @State private var busy: String?
+    @State private var report = ""
+    @AppStorage("native.home.lastRefresh") private var lastSync = 0.0
+    private var platforms: [PlatformWebsite] {
+        PlatformCatalog.rows.filter { NativeParcelSync.platforms.contains($0.id) || NativeWebAutoSync.platforms.contains($0.id) }
+    }
+
+    private func paused(_ id: String) -> Bool {
+        if id == "pdd" { return !PddAccountProtection.webAccessAllowed }
+        return ["taobao", "cainiao"].contains(id) &&
+            (UserDefaults.standard.object(forKey: "native.platform.enabled." + id) as? Bool) == false
+    }
+
+    private func loadSessions() async {
+        var found: [String: [String]] = [:]
+        for platform in platforms {
+            guard !Task.isCancelled else { return }
+            let id = platform.id
+            if id == "mi" {
+                if NativeMiExpress.hasSession { found[id] = [ParcelAccounts.activeID(for: id)] }
+            } else if id == "cainiao" {
+                found[id] = found["taobao"]
+            } else if id == "pdd" && paused(id) {
+                continue
+            } else {
+                let profiles = await ParcelAccounts.authorizedAccounts(for: id)
+                if !profiles.isEmpty { found[id] = profiles.map(\.id) }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        sessions = found
+        loaded = true
+    }
+
+    private func sync(_ id: String? = nil) {
+        guard busy == nil else { return }
+        busy = id ?? "all"
+        report = ""
+        Task {
+            defer { busy = nil }
+            guard let id else {
+                let messages = await ParcelManualSync.refreshAll()
+                report = messages.joined(separator: "\n")
+                return
+            }
+            var results: [String] = []
+            for account in sessions[id] ?? [] {
+                guard !paused(id), UIApplication.shared.applicationState == .active else { break }
+                let name = id == "mi" ? "小米" : ParcelAccounts.displayName(account, platform: id)
+                if NativeParcelSync.platforms.contains(id) {
+                    do {
+                        let result = try await NativeParcelSync.run(id, force: true, accountID: account)
+                        results.append(name + " · " + result.description)
+                    } catch let skip as NativeSyncDeferred {
+                        results.append(name + " · " + skip.reason)
+                    } catch { results.append(name + " · " + error.localizedDescription) }
+                }
+                if NativeWebAutoSync.platforms.contains(id) {
+                    let web = NativeWebAutoSync.shared
+                    _ = await web.request(id, force: true, accountID: account)
+                    results.append(name + " · " + web.lastQueueDecision(id, accountID: account))
+                }
+            }
+            report = results.joined(separator: "\n")
+        }
+    }
+
+    @ViewBuilder private func platformRow(_ platform: PlatformWebsite) -> some View {
+        let id = platform.id
+        let count = sessions[id]?.count ?? 0
+        let last = UserDefaults.standard.double(forKey: "native.sync.success." + id)
+        let result = UserDefaults.standard.string(forKey: "native.sync.result." + id)
+        let available = count > 0 && !paused(id)
+        HStack(spacing: 12) {
+            NavigationLink {
+                if id == "mi" { XiaomiAccountPage() }
+                else { MultiAccountPage(platformID: id) }
+            } label: {
+                PlatformBrandMark(id: id)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(platform.title).font(.headline)
+                    if available {
+                        HStack {
+                            Text("\(count) 个账号")
+                            if last > 0 { Text(Date(timeIntervalSince1970: last), style: .relative) + Text("前同步") }
+                        }.font(.caption).foregroundStyle(.secondary)
+                        if let result { Text(result).lineLimit(2).font(.caption).foregroundStyle(.secondary) }
+                    } else {
+                        Text(paused(id) ? "同步已暂停" : (last > 0 ? "请重新登录" : "去授权"))
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
-            Section("授权状态") {
-                Label("普通网页版登录不等于订单 API 授权", systemImage: "lock.shield")
-                    .foregroundStyle(.secondary)
-                Text("不会请求账号密码，也不会把账号 Cookie 上传到第三方服务器。官方接口获得授权后，才能增加自动订单同步。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            .accessibilityHint("管理账号")
+            if available {
+                Button("同步") { sync(id) }
+                    .buttonStyle(.bordered).controlSize(.small).disabled(busy != nil)
+                    .accessibilityLabel("同步" + platform.title)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Button { sync() } label: {
+                    HStack {
+                        if busy != nil { ProgressView() }
+                        else { Image(systemName: "arrow.triangle.2.circlepath") }
+                        Text(busy == nil ? "同步全部平台" : "正在同步…")
+                        Spacer()
+                        if lastSync > 0 {
+                            Text(Date(timeIntervalSince1970: lastSync), style: .time).font(.caption)
+                        }
+                    }
+                }.disabled(busy != nil)
+                if !report.isEmpty {
+                    DisclosureGroup("本次请求详情") { Text(report).font(.footnote) }
+                }
+            }
+            Section("添加包裹") {
+                NavigationLink { NativeTrackSearchPage() } label: { Label("添加运单", systemImage: "shippingbox") }
+                NavigationLink { BatchWaybillPage() } label: { Label("批量导入运单", systemImage: "list.bullet") }
+                NavigationLink {
+                    List(platforms) { item in
+                        NavigationLink {
+                            if item.id == "douyin" { DouyinImportView() }
+                            else { PlatformImportView(platformName: item.title, platformID: item.id) }
+                        } label: { Text(item.title) }
+                    }.navigationTitle("选择物流来源")
+                } label: { Label("粘贴物流信息", systemImage: "doc.on.clipboard") }
+            }
+            if loaded {
+                let ready = platforms.filter { sessions[$0.id] != nil && !paused($0.id) }
+                let others = platforms.filter { sessions[$0.id] == nil || paused($0.id) }
+                if !ready.isEmpty {
+                    Section("可同步 · 点击平台管理账号") {
+                        ForEach(ready) { platform in platformRow(platform) }
+                    }
+                }
+                if !others.isEmpty {
+                    Section("授权与启用") { ForEach(others) { platform in platformRow(platform) } }
+                }
+            } else { ProgressView("检查本机账号…") }
+            Section {
+                NavigationLink("刷新与同步") { RefreshSettingsPage() }
+                NavigationLink("同步日志") { ParcelRunLogPage() }
             }
         }
         .navigationTitle("平台导入")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top, spacing: 0) { SyncStatusStrip() }
+        .task { await loadSessions() }
     }
 }
 struct CourierSettings: View {

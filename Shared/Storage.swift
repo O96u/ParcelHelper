@@ -138,11 +138,10 @@ import WidgetKit
         url = localFile
         let data = try? Data(contentsOf: localFile)
         let backup = localFile.appendingPathExtension("backup")
-        let recovered = (try? Data(contentsOf: backup)).flatMap {
-            try? JSONDecoder().decode(Snapshot.self, from: $0)
-        }
         let primary = data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
-        snapshot = primary ?? recovered ?? Snapshot()
+        snapshot = primary ?? (try? Data(contentsOf: backup)).flatMap {
+            try? JSONDecoder().decode(Snapshot.self, from: $0)
+        } ?? Snapshot()
         if primary == nil, let data {
             // Preserve corrupt bytes for recovery, never replace a good backup.
             try? data.write(to: localFile.appendingPathExtension("damaged"), options: .atomic)
@@ -152,10 +151,34 @@ import WidgetKit
         if discoverStations() { persist() }
     }
     func homeWidgetSnapshot() -> HomeWidgetSnapshot {
-        let pending = snapshot.parcels.filter { $0.type == "delivery" && $0.isPending }
-            .sorted { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
-        let transit = snapshot.parcels.filter { $0.type == "delivery" && $0.isTransit }
-            .sorted { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
+        Self.makeWidgetSnapshot(snapshot, lastSync: UserDefaults.standard.double(forKey: "native.home.lastRefresh"))
+    }
+
+    // A successful read with no parcel changes only needs to publish freshness.
+    func publishWidgetTimestamp() {
+        let current = snapshot
+        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
+        persistenceQueue.async {
+            let widget = Self.makeWidgetSnapshot(current, lastSync: lastSync)
+            let result = HomeWidgetSharedStore.writeWithChange(widget)
+            if result.saved && result.changed {
+                WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetSharedStore.kind)
+            }
+        }
+    }
+
+    nonisolated private static func makeWidgetSnapshot(_ snapshot: Snapshot, lastSync: Double) -> HomeWidgetSnapshot {
+        var pending: [Parcel] = []
+        var transit: [Parcel] = []
+        for parcel in snapshot.parcels where parcel.type == "delivery" {
+            switch parcel.listGroup {
+            case .pending: pending.append(parcel)
+            case .transit: transit.append(parcel)
+            default: break
+            }
+        }
+        pending.sort { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
+        transit.sort { ($0.trackUpdatedAt ?? $0.createdAt) > ($1.trackUpdatedAt ?? $1.createdAt) }
         func row(_ parcel: Parcel) -> HomeWidgetParcel {
             HomeWidgetParcel(
                 id: parcel.uuid, code: parcel.displayCode,
@@ -164,7 +187,6 @@ import WidgetKit
                 station: parcel.stationText, latest: parcel.currentTrackingText,
                 source: parcel.source ?? parcel.srcApp?.id ?? "")
         }
-        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
         return HomeWidgetSnapshot(
             pending: Array(pending.prefix(10)).map(row),
             transit: Array(transit.prefix(6)).map(row),
@@ -191,7 +213,7 @@ import WidgetKit
         _ = discoverStations()
         snapshot.updatedAt = Date()
         let current = snapshot
-        let widgetSnapshot = homeWidgetSnapshot()
+        let lastSync = UserDefaults.standard.double(forKey: "native.home.lastRefresh")
         let destination = url
         let status = persistenceStatus
         persistenceQueue.async {
@@ -203,6 +225,7 @@ import WidgetKit
                 }
                 try data.write(to: destination, options: .atomic)
                 status.succeeded = true
+                let widgetSnapshot = Self.makeWidgetSnapshot(current, lastSync: lastSync)
                 let published = HomeWidgetSharedStore.writeWithChange(widgetSnapshot)
                 if published.saved {
                     HomeWidgetSharedStore.clearPicked(widgetOps)

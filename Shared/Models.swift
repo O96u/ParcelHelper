@@ -1,5 +1,21 @@
 import Foundation
 
+enum PickupKeywords {
+    static let pendingKey = "native.pickup.pendingKeywords"
+    static let pickedKey = "native.pickup.pickedKeywords"
+
+    static func parse(_ raw: String) -> [String] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",，、\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func matches(_ text: String, key: String) -> Bool {
+        guard !text.isEmpty, let terms = UserDefaults.standard.stringArray(forKey: key) else { return false }
+        return terms.contains(where: text.contains)
+    }
+}
+
 enum TrackingStatus: String, Codable, Hashable, Sendable {
     case picked, signed, delivered, pending, returned, exception
 
@@ -88,18 +104,18 @@ enum TrackMerge {
         }.map(\.element)
     }
     static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String,
-                      summaryStatus: TrackingStatus? = nil) {
+                      summaryStatus: TrackingStatus? = nil, preferIncomingOnTie: Bool = false) {
         let old = ordered(parcel.trackNodes)
         let incoming = ordered(nodes)
         let oldDate = old.first.flatMap { date($0.time) }
         let newDate = incoming.first.flatMap { date($0.time) }
         let accept: Bool
         if let oldDate {
-            accept = newDate.map { $0 > oldDate } ?? false
+            accept = newDate.map { $0 > oldDate || (preferIncomingOnTie && $0 == oldDate) } ?? false
         } else {
-            accept = old.isEmpty || newDate != nil
+            accept = old.isEmpty || newDate != nil || (preferIncomingOnTie && !incoming.isEmpty)
         }
-        // Preserve the existing event when sources disagree at equal time.
+        // Only an explicit order feed may win a tie with a station feed.
         parcel.trackNodes = Array(ordered(accept ? incoming + old : old + incoming).prefix(60))
         if accept {
             let latest = incoming.first?.text ?? summary
@@ -161,6 +177,20 @@ struct Parcel: Codable, Identifiable, Hashable {
     var allOrderIDs: [String] {
         Array(Set((linkedOrderIDs ?? []) + [orderId ?? ""]).subtracting([""])).sorted()
     }
+    var trackingAccountIDs: [String] {
+        let accounts = linkedAccounts ?? []
+        guard source == "pdd", accounts.count > 1 else { return accounts }
+        let orders = allOrderIDs
+        let owners = accounts.filter { id in
+            orders.contains { key in
+                if id == "legacy:pdd" {
+                    return key.hasPrefix("pdd:") && !key.dropFirst(4).contains(":")
+                }
+                return key.hasPrefix("pdd:" + id + ":")
+            }
+        }
+        return owners + accounts.filter { !owners.contains($0) }
+    }
     var pickedByUser: Bool = false
     var eta: String? = nil
     var etaAt: Double? = nil
@@ -199,7 +229,9 @@ struct Parcel: Codable, Identifiable, Hashable {
                      "收件人已取", "收件人取件", "已从驿站取出",
                      "已从代收点取出", "已从快递柜取出", "已从自提点取出",
                      "快件已取出签收", "包裹已取出签收", "取出并签收"]
-        return terms.contains(where: text.contains)
+        return terms.contains(where: text.contains) ||
+            (!isReturn(text) && !["尚未领取", "未领取", "待领取", "请领取", "未取走", "未取出"].contains(where: text.contains) &&
+             PickupKeywords.matches(text, key: PickupKeywords.pickedKey))
     }
 
     /// Prefer the most recent real tracking event to the platform's summary.
@@ -285,7 +317,8 @@ struct Parcel: Codable, Identifiable, Hashable {
         return !isReturn(text) && !confirmsRecipientPickup(text) && !confirmsPersonalSignature(text) &&
             !["正在派送", "派送途中", "即将送达", "将送达", "预计送达", "预计到达", "即将到达", "尚未到达", "尚未入库"].contains(where: text.contains) &&
             (["待取件", "已到站", "待自提", "待领取", "已入柜"].contains(where: text.contains) ||
-             (station.contains(where: text.contains) && handoff.contains(where: text.contains)))
+             (station.contains(where: text.contains) && handoff.contains(where: text.contains)) ||
+             PickupKeywords.matches(text, key: PickupKeywords.pendingKey))
     }
     static func trackingStatus(_ text: String, reported: TrackingStatus? = nil,
                                summary: TrackingStatus? = nil) -> TrackingStatus? {

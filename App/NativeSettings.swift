@@ -64,6 +64,35 @@ struct PlatformImportHubPage: View {
     var body: some View { PlatformsHome().navigationTitle("平台物流导入") }
 }
 
+struct PickupKeywordSettings: View {
+    @EnvironmentObject private var store: ParcelStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var pending = UserDefaults.standard.stringArray(forKey: PickupKeywords.pendingKey)?.joined(separator: "，") ?? ""
+    @State private var picked = UserDefaults.standard.stringArray(forKey: PickupKeywords.pickedKey)?.joined(separator: "，") ?? ""
+
+    var body: some View {
+        Form {
+            Section("待取件") {
+                TextField("例如：已存至邻里服务站", text: $pending, axis: .vertical)
+            }
+            Section("已取件") {
+                TextField("例如：本人已核销出库", text: $picked, axis: .vertical)
+            }
+            Text("匹配物流文字，多个短语用逗号分隔。清空后仅使用内置规则。平台明确状态优先。请使用完整短语，以免误判。同步时已确认取件的记录不会自动撤销。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .navigationTitle("取件状态关键词")
+        .toolbar {
+            Button("保存") {
+                UserDefaults.standard.set(PickupKeywords.parse(pending), forKey: PickupKeywords.pendingKey)
+                UserDefaults.standard.set(PickupKeywords.parse(picked), forKey: PickupKeywords.pickedKey)
+                store.persist()
+                dismiss()
+            }
+        }
+    }
+}
+
 struct ShortcutsSettingsPage: View {
     @AppStorage("native.clipboard.autoRecognize") private var autoRecognizeClipboard = true
 
@@ -1224,6 +1253,7 @@ struct HomeWidgetSettingsPage: View {
 }
 
 struct RefreshSettingsPage: View {
+    @AppStorage("native.refresh.mode") private var mode = RefreshPolicy.mode.rawValue
     @AppStorage("native.refresh.app") private var appMin = 15
     @AppStorage("native.bg.refresh.enabled") private var backgroundEnabled = true
     @AppStorage("native.bg.refresh.registration") private var registration = "尚未检查"
@@ -1240,12 +1270,28 @@ struct RefreshSettingsPage: View {
     var body: some View {
         Form {
             Section("前台自动同步") {
-                Stepper("刷新间隔：\(appMin) 分钟", value: $appMin, in: 5...120, step: 5)
-                Text("达到间隔时尝试同步；手动刷新不受此间隔限制。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                Picker("刷新模式", selection: $mode) {
+                    Text("智能刷新").tag("smart")
+                    Text("固定间隔").tag("fixed")
+                    Text("仅手动刷新").tag("manual")
+                }
+                if mode == "fixed" {
+                    Stepper("刷新间隔：\(appMin) 分钟", value: $appMin, in: 5...120, step: 5)
+                } else if mode == "smart" {
+                    Text("派送中的订阅运单最快 5 分钟检查一次，待取件约 10 分钟，运输中约 30 分钟。网页订单至少间隔 30 分钟，暂无活跃包裹时每小时检查新单。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if mode == "manual" {
+                    Text("停止新的自动同步和后台申请。正在读取的任务会继续完成。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("低电量模式下自动查询至少间隔 1 小时。下拉刷新仍可手动查询。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                NavigationLink("同步日志") { ParcelRunLogPage() }
             }
             Section("后台智能刷新") {
-                Toggle("允许后台刷新", isOn: $backgroundEnabled)
+                Toggle("允许后台刷新", isOn: $backgroundEnabled).disabled(mode == "manual")
                 Text("后台由 iOS 调度：小米、丰巢及已启用的运单查询服务可尝试运行，即使当前没有包裹也可发现新件。菜鸟与拼多多依赖 WebKit 会话，暂保留前台查询。低电量、系统限制和强制关闭 App 均可能暂停后台刷新。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -1260,11 +1306,16 @@ struct RefreshSettingsPage: View {
                 LabeledContent("最近结束", value: dateLabel(lastFinished))
                 LabeledContent("最近结果", value: lastResult)
                 Button("重新申请后台刷新") { ParcelBackgroundRefresh.scheduleNext() }
-                    .disabled(!backgroundEnabled)
+                    .disabled(!backgroundEnabled || mode == "manual")
                 Text("最早申请时间不是系统承诺的执行时间。").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("刷新频率")
+        .onChange(of: mode) { _, value in
+            if value == "manual" { NativeWebAutoSync.shared.removeAutomaticJobs() }
+            ParcelBackgroundRefresh.scheduleNext()
+            ParcelStore.shared.persist()
+        }
         .onChange(of: backgroundEnabled) { _, enabled in
             if enabled { ParcelBackgroundRefresh.scheduleNext() }
             else { ParcelBackgroundRefresh.cancelScheduled() }

@@ -326,7 +326,7 @@ enum SyncJSON {
         let last = UserDefaults.standard.double(forKey: key)
         // Force bypasses retry backoff, not endpoint rate limiting. The old
         // condition unintentionally let a rapid manual tap burst the API.
-        if now - last < minGap {
+        if now >= last && now - last < minGap {
             let remaining = max(1, Int(ceil(minGap - max(0, now - last))))
             throw NativeSyncDeferred(reason: "30 秒内已有请求，约 \(remaining) 秒后可重试")
         }
@@ -404,7 +404,7 @@ enum SyncJSON {
             let syncedAt = Date().timeIntervalSince1970
             UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
             let count = merge(prepared, notifyNewArrival: hadBaseline)
-            if count == 0 { ParcelStore.shared.persist() }
+            if count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
             UserDefaults.standard.set(true, forKey: baselineKey)
             let result = NativeSyncResult(
                 name: id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
@@ -494,7 +494,15 @@ enum SyncJSON {
         var newArrivalNotifications = 0
         var notificationChanges: [(Parcel?, Parcel)] = []
         var pendingWrites: [Parcel] = []
+        guard !rows.isEmpty else { return 0 }
         var working = store.snapshot.parcels
+        // Keep indices stable by appending new working rows. Persist in the original batch order.
+        var mailIndex: [String: Int] = [:]
+        for (index, parcel) in working.enumerated() {
+            guard let mail = parcel.mailNo, !mail.isEmpty else { continue }
+            let key = codeKey(mail)
+            if mailIndex[key] == nil { mailIndex[key] = index }
+        }
         var inserted = 0
         var updated = 0
         var historicalSkipped = 0
@@ -533,15 +541,13 @@ enum SyncJSON {
                 row.latest.contains($0) || row.orderStatus.contains($0)
             }
             let normalizedMail = codeKey(mail)
-            let byMail = normalizedMail.isEmpty ? nil : working.first {
-                codeKey($0.mailNo ?? "") == normalizedMail
-            }
-            let byOrder = orderKey.isEmpty ? nil : working.first {
+            let byMail = normalizedMail.isEmpty ? nil : mailIndex[normalizedMail].map { working[$0] }
+            let byOrder = byMail != nil || orderKey.isEmpty ? nil : working.first {
                 $0.allOrderIDs.contains(orderKey) &&
                     (mail.isEmpty || ($0.mailNo ?? "").isEmpty ||
                      codeKey($0.mailNo ?? "") == normalizedMail)
             }
-            let byCode = (wasArrived && !code.isEmpty && !row.station.isEmpty &&
+            let byCode = (byMail == nil && byOrder == nil && wasArrived && !code.isEmpty && !row.station.isEmpty &&
                 row.station != "其他驿站") ? working.first {
                     ($0.mailNo ?? "").isEmpty && $0.isPending && $0.createdAt >= cutoff &&
                     codeKey($0.code) == codeKey(code) && $0.stationText == row.station &&
@@ -551,6 +557,7 @@ enum SyncJSON {
             if let closure {
                 if var existing = previous, !existing.isDone, !existing.isSigned, existing.closed != closure {
                     existing.closed = closure
+                    SyncProgress.shared.changed(existing.uuid, new: false)
                     pendingWrites.append(existing)
                     if let index = working.firstIndex(where: { $0.uuid == existing.uuid }) { working[index] = existing }
                     ParcelNotifications.cancel(existing.uuid)
@@ -593,15 +600,19 @@ enum SyncJSON {
             }
             if (p.mailNo ?? "").isEmpty && !mail.isEmpty { p.mailNo = mail }
 
+            // PddOrderSync supplies an order ID. Station rows (including delegated accounts)
+            // deliberately use the order number only for the detail request.
+            let orderFeed = row.source == "pdd" && !orderKey.isEmpty
+            let stationOnly = priorSource == "pdd" && previous?.allOrderIDs.isEmpty == true
             if priorSource == nil || priorSource?.isEmpty == true ||
-                (!isAggregator(row.source) && isAggregator(priorSource)) {
+                (!isAggregator(row.source) && (isAggregator(priorSource) || (stationOnly && !orderKey.isEmpty))) {
                 p.source = row.source
                 let names = ["douyin": "抖音商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
                              "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
                 p.srcApp = SourceApp(id: row.source, name: names[row.source] ?? row.source)
             }
             if (p.itemTitle == nil || p.itemTitle?.isEmpty == true ||
-                p.itemTitle == "拼多多订单"), !row.title.isEmpty { p.itemTitle = row.title }
+                p.itemTitle == "拼多多订单" || (orderFeed && stationOnly && row.title != "拼多多订单")), !row.title.isEmpty { p.itemTitle = row.title }
             if (p.trackCompany == nil || p.trackCompany?.isEmpty == true ||
                 ["其他快递", "快递包裹", "未知", "未知快递"].contains(p.trackCompany ?? "")), !row.company.isEmpty {
                 p.trackCompany = row.company
@@ -620,7 +631,8 @@ enum SyncJSON {
                 p.codes = Array(p.codes.prefix(3))
             }
             if shouldStoreCode && p.code.isEmpty { p.code = code }
-            TrackMerge.apply(to: &p, nodes: row.tracks, summary: row.latest, summaryStatus: row.summaryStatus)
+            TrackMerge.apply(to: &p, nodes: row.tracks, summary: row.latest, summaryStatus: row.summaryStatus,
+                             preferIncomingOnTie: orderFeed && priorSource == "pdd")
             if !row.tracks.isEmpty || verifiedOrderProgress {
                 p.trackUpdatedAt = Date().timeIntervalSince1970 * 1000
             }
@@ -643,9 +655,11 @@ enum SyncJSON {
             let contentChanged = p.hasSyncedContentChange(comparedTo: previous)
             if contentChanged || p.trackUpdatedAt != previous?.trackUpdatedAt {
                 pendingWrites.append(p)
-                if let index = working.firstIndex(where: { $0.uuid == p.uuid }) { working[index] = p }
-                else { working.insert(p, at: 0) }
+                let index = working.firstIndex(where: { $0.uuid == p.uuid }) ?? working.count
+                if index == working.count { working.append(p) } else { working[index] = p }
+                if !normalizedMail.isEmpty { mailIndex[normalizedMail] = index }
                 guard contentChanged else { continue }
+                SyncProgress.shared.changed(p.uuid, new: previous == nil)
                 if previous != nil {
                     notificationChanges.append((previous, p))
                 } else if notifyNewArrival && p.isPending && newArrivalNotifications < 3 {
@@ -964,13 +978,18 @@ enum SyncJSON {
         if usePdd {
             let known = Set(ParcelAccounts.accounts(for: "pdd").map(\.id))
             let candidates = accountIDs.isEmpty ? [ParcelAccounts.activeID(for: "pdd")] : accountIDs.filter { known.contains($0) }
+            var statusOnly: NativeTrackLookup?
             for id in candidates.prefix(3) {
+                if Task.isCancelled { return nil }
                 if let detail = try? await pddTrack(mail, accountID: id), !detail.nodes.isEmpty || detail.status != nil {
-                    return NativeTrackLookup(mailNo: mail, company: detail.company,
+                    let result = NativeTrackLookup(mailNo: mail, company: detail.company,
                         shipperCode: "", latest: detail.latest,
                         nodes: detail.nodes, summaryStatus: detail.status, provider: "拼多多")
+                    if !detail.nodes.isEmpty { return result }
+                    if statusOnly == nil { statusOnly = result }
                 }
             }
+            if let statusOnly { return statusOnly }
         }
         if useCainiao {
             // First query the account which imported the parcel. A friend's

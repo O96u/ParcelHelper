@@ -4,7 +4,41 @@ import Foundation
 /// Tests/ParcelModelTests.swift -o /tmp/parcel-model-tests && /tmp/parcel-model-tests
 @main
 struct ParcelModelTests {
+    static func testPickupKeywords() {
+        let defaults = UserDefaults.standard
+        let pending = defaults.object(forKey: PickupKeywords.pendingKey)
+        let picked = defaults.object(forKey: PickupKeywords.pickedKey)
+        defer {
+            defaults.set(pending, forKey: PickupKeywords.pendingKey)
+            defaults.set(picked, forKey: PickupKeywords.pickedKey)
+        }
+        let terms = PickupKeywords.parse(" 已存至邻里服务站，,待核销、 自助领取中 ")
+        precondition(terms.count == 3)
+        defaults.set(terms, forKey: PickupKeywords.pendingKey)
+        defaults.set(["核销出库"], forKey: PickupKeywords.pickedKey)
+        precondition(Parcel.trackingStatus("包裹已存至邻里服务站") == .pending)
+        precondition(Parcel.trackingStatus("本人已核销出库") == .picked)
+        precondition(Parcel.trackingStatus("核销出库失败，未取件") != .picked)
+        precondition(Parcel.trackingStatus("核销出库", reported: .returned) == .returned)
+    }
+
     static func main() {
+        testPickupKeywords()
+        var delegated = Parcel()
+        delegated.source = "pdd"
+        delegated.linkedAccounts = ["friend", "buyer"]
+        delegated.orderId = "pdd:buyer:123"
+        precondition(delegated.trackingAccountIDs == ["buyer", "friend"])
+        delegated.code = "23-45"
+        let station = TrackNode(time: "1800000000", text: "驿站信息")
+        let order = TrackNode(time: station.time, text: "订单详情")
+        delegated.trackNodes = [station]
+        TrackMerge.apply(to: &delegated, nodes: [order], summary: "", preferIncomingOnTie: true)
+        TrackMerge.apply(to: &delegated, nodes: [station], summary: "")
+        precondition(delegated.trackNodes.first == order && delegated.code == "23-45")
+        TrackMerge.apply(to: &delegated, nodes: [TrackNode(time: "1799999999", text: "旧订单")],
+                         summary: "", preferIncomingOnTie: true)
+        precondition(delegated.trackNodes.first == order)
         var shipment = Parcel()
         shipment.trackNodes = [TrackNode(time: "12-19 17:01", text: "您的包裹已送达签收，签收地：某超市")]
         precondition(shipment.isSigned && shipment.listGroup == .completed && !shipment.isDone)

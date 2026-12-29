@@ -3,9 +3,32 @@ import Foundation
 // Shared by app and Widget extension; the Widget only reads this setting
 // from its latest snapshot, never starts a network refresh.
 enum RefreshPolicy {
+    enum Mode: String { case smart, fixed, manual }
+    static var mode: Mode {
+        let defaults = UserDefaults.standard
+        if let raw = defaults.string(forKey: "native.refresh.mode"), let mode = Mode(rawValue: raw) { return mode }
+        return defaults.object(forKey: "native.refresh.app") == nil ? .smart : .fixed
+    }
     static var minutes: Int {
-        let configured = UserDefaults.standard.object(forKey: "native.refresh.app") as? Int ?? 15
-        return max(5, min(120, configured))
+        guard mode == .fixed else { return 15 }
+        let configured = UserDefaults.standard.integer(forKey: "native.refresh.app")
+        return configured == 0 ? 15 : max(5, min(120, configured))
+    }
+
+    enum Activity: Int { case idle = 60, transit = 30, pending = 10, dispatch = 5 }
+    static func foregroundDelay(mode: Mode, preferred: Int, activity: Activity,
+                                platform: String, web: Bool, lowPower: Bool) -> TimeInterval {
+        if mode == .manual { return .infinity }
+        let minutes: Int
+        if mode == .fixed {
+            minutes = max(5, min(120, preferred))
+        } else if web {
+            minutes = max(30, activity.rawValue)
+        } else {
+            let floor = platform == "mi" ? 15 : (platform.isEmpty ? 5 : 10)
+            minutes = max(floor, activity.rawValue)
+        }
+        return TimeInterval((lowPower ? max(60, minutes) : minutes) * 60)
     }
 
     static func backgroundDelay(hasPending: Bool, hasActive: Bool,

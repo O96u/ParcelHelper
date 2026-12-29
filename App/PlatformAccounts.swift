@@ -196,7 +196,7 @@ struct Kuaidi100BrandMark: View {
     }
 }
 
-private struct PlatformBrandMark: View {
+struct PlatformBrandMark: View {
     let id: String
     var body: some View {
         Group {
@@ -555,19 +555,7 @@ struct PlatformAccountsPage: View {
         guard !isSyncing else { return }
         isSyncing = true
         Task {
-            var reports = await NativeHomeRefresh.refresh(force: true)
-            var queued = 0
-            for platform in NativeWebAutoSync.platforms {
-                if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
-                for account in await ParcelAccounts.authorizedAccounts(for: platform) {
-                    if await NativeWebAutoSync.shared.request(platform, force: true,
-                                                               accountID: account.id) {
-                        queued += 1
-                    }
-                }
-            }
-            if queued > 0 { reports.append("已安排 \(queued) 个账号的购物订单同步") }
-            if reports.isEmpty { reports.append("尚无可自动同步的已授权账号") }
+            let reports = await ParcelManualSync.refreshAll()
             lastGlobalSync = Date().timeIntervalSince1970
             UserDefaults.standard.set(lastGlobalSync, forKey: "native.account.lastSync")
             isSyncing = false

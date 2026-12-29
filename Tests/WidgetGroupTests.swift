@@ -12,6 +12,23 @@ import Foundation
         precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 2, transit: 0, preferredMinutes: 60) == 3600)
         precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 0, transit: 2, preferredMinutes: 15) == 10800)
         precondition(RefreshPolicy.widgetDelay(hasSnapshot: true, pending: 0, transit: 0, preferredMinutes: 15) == 43200)
+        func delay(_ activity: RefreshPolicy.Activity, _ platform: String = "",
+                   mode: RefreshPolicy.Mode = .smart, web: Bool = false,
+                   low: Bool = false, preferred: Int = 15) -> TimeInterval {
+            RefreshPolicy.foregroundDelay(mode: mode, preferred: preferred, activity: activity,
+                                          platform: platform, web: web, lowPower: low)
+        }
+        precondition(delay(.dispatch) == 300)
+        precondition(delay(.pending, "pdd") == 600)
+        precondition(delay(.dispatch, "mi") == 900)
+        precondition(delay(.transit, "cainiao") == 1800)
+        precondition(delay(.pending, "pdd", web: true) == 1800)
+        precondition(delay(.idle, "taobao", web: true) == 3600)
+        precondition(delay(.dispatch, mode: .manual).isInfinite)
+        precondition(delay(.idle, mode: .fixed, preferred: 2) == 300)
+        precondition(delay(.pending, mode: .fixed, preferred: 200) == 7200)
+        precondition(delay(.dispatch, low: true) == 3600)
+        precondition(delay(.idle, mode: .fixed, low: true, preferred: 90) == 5400)
         let now = Date()
         precondition(RefreshPolicy.shouldReloadTimestamp(previous: .distantPast, current: now))
         precondition(RefreshPolicy.shouldReloadTimestamp(previous: now.addingTimeInterval(-1800), current: now))

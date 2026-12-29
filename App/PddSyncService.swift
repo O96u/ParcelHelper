@@ -113,6 +113,12 @@ import WebKit
         let root = SyncJSON.dict(json["result"])
         let groups = SyncJSON.list(root["combine_list"])
         var output: [NativeSyncParcel] = []
+        let cursorKey = "native.pdd.stationCursor." + accountID
+        let count = groups.reduce(0) { total, group in
+            let combined = SyncJSON.list(group["combine_track_list"])
+            return total + (combined.isEmpty ? SyncJSON.list(group["list"]).count : combined.count)
+        }
+        let start = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(count, 1)
         for group in groups {
             let station = SyncJSON.first(group, ["company_name", "station_name"])
             let list = SyncJSON.list(group["combine_track_list"]).isEmpty ?
@@ -120,7 +126,16 @@ import WebKit
             for item in list {
                 var p = NativeSyncParcel(source: "pdd")
                 p.accountID = accountID
-                p.mailNo = SyncJSON.first(item, ["tracking_number", "mail_no"])
+                let shipping = SyncJSON.dict(item["shipping"])
+                let params = URLComponents(string: SyncJSON.str(item["jump_url"]))?.queryItems ?? []
+                func field(_ keys: [String]) -> String {
+                    for record in [item, shipping] {
+                        let value = SyncJSON.first(record, keys)
+                        if !value.isEmpty { return value }
+                    }
+                    return params.first(where: { keys.contains($0.name) })?.value ?? ""
+                }
+                p.mailNo = field(["tracking_number", "mail_no", "trackingNumber", "mailNo"])
                 p.company = SyncJSON.first(item, ["shipping_name", "shipping_company",
                                                    "shipping_company_name", "express_company_name"])
                 if p.company.isEmpty {
@@ -135,12 +150,10 @@ import WebKit
                 p.summaryStatus = status.value
                 if SyncJSON.isMail(p.mailNo) {
                     // Detailed route is fetched only for a small, bounded batch.
-                    if output.count < 12 {
+                    if (output.count + count - start) % max(1, count) < 12 {
                         do {
-                            let jump = SyncJSON.str(item["jump_url"])
-                            let params = URLComponents(string: jump)?.queryItems ?? []
-                            let order = params.first(where: { $0.name == "order_sn" })?.value ?? ""
-                            let sourceType = params.first(where: { $0.name == "source_type" })?.value ?? SyncJSON.str(item["source_type"])
+                            let order = field(["order_sn", "orderSn"])
+                            let sourceType = field(["source_type", "sourceType"])
                             let detail = try await pddTrack(p.mailNo, accountID: accountID, orderSN: order, sourceType: sourceType)
                             if !detail.company.isEmpty { p.company = detail.company }
                             p.tracks = detail.nodes
@@ -156,6 +169,7 @@ import WebKit
                 output.append(p)
             }
         }
+        if count > 12 { UserDefaults.standard.set((start + 12) % count, forKey: cursorKey) }
         // Collected parcels may drop out of the station list. Recheck their
         // waybills through the same authorized account and keep the work bounded.
         let seen = Set(output.map { $0.mailNo.uppercased() })
@@ -209,6 +223,13 @@ import WebKit
                             URLQueryItem(name: "entry_source", value: "9")]
         // Same request error handling as station API, but query is GET.
         let path = "/api/express/shipping/track?" + (parts.percentEncodedQuery ?? "")
+        func shippingData(_ json: [String: Any]) -> [String: Any] {
+            for layer in [json, SyncJSON.dict(json["result"]), SyncJSON.dict(json["data"])] {
+                let shipping = SyncJSON.dict(layer["shipping"])
+                if !shipping.isEmpty { return shipping }
+            }
+            return [:]
+        }
         var response: [String: Any]
         if !orderSN.isEmpty {
             var body: [String: Any] = ["order_sn": orderSN, "entry_source": NSNull(), "query_type": 1]
@@ -221,19 +242,39 @@ import WebKit
                 default: response = [:]
                 }
             }
-            let shipping = SyncJSON.dict(response["shipping"])
+            let shipping = shippingData(response)
             let reportedMail = SyncJSON.first(shipping, ["tracking_number", "mail_no"])
             let status = pddStatus(shipping).value
-            if (SyncJSON.list(shipping["traces"]).isEmpty && status == nil) ||
-                (status != nil && reportedMail.isEmpty) ||
-                (!reportedMail.isEmpty && reportedMail.caseInsensitiveCompare(mail) != .orderedSame) {
+            if reportedMail.caseInsensitiveCompare(mail) != .orderedSame ||
+                (SyncJSON.list(shipping["traces"]).isEmpty && status == nil) {
                 try Task.checkCancellation()
                 response = try await pddJSON(path, accountID: accountID)
+            } else if SyncJSON.list(shipping["traces"]).isEmpty {
+                // Keep a verified order status if the waybill endpoint has no route.
+                try Task.checkCancellation()
+                do {
+                    let fallback = try await pddJSON(path, accountID: accountID)
+                    let route = shippingData(fallback)
+                    let number = SyncJSON.first(route, ["tracking_number", "mail_no"])
+                    if (number.isEmpty || number.caseInsensitiveCompare(mail) == .orderedSame),
+                       !SyncJSON.list(route["traces"]).isEmpty {
+                        var combined = shipping
+                        combined["traces"] = route["traces"]
+                        response = ["shipping": combined]
+                    }
+                } catch let error as NativeSyncError {
+                    switch error {
+                    case .noLogin, .verify: throw error
+                    default: break
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                }
             }
         } else {
             response = try await pddJSON(path, accountID: accountID)
         }
-        let shipping = SyncJSON.dict(response["shipping"])
+        let shipping = shippingData(response)
         let reportedMail = SyncJSON.first(shipping, ["tracking_number", "mail_no"])
         guard reportedMail.isEmpty || reportedMail.caseInsensitiveCompare(mail) == .orderedSame else {
             throw NativeSyncError.badResponse("拼多多返回的运单号不匹配")

@@ -139,14 +139,23 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
     @AppStorage("native.appearance.color") private var themeColor = "blue"
     @State private var didCheckInitialNotificationPermission = false
 
+    @MainActor private func checkForeground() async {
+        guard UIApplication.shared.applicationState == .active, RefreshPolicy.mode != .manual else { return }
+        async let native = NativeHomeRefresh.refresh()
+        await NativeWebAutoSync.shared.refreshAvailable()
+        _ = await native
+    }
+
     var body: some Scene {
         WindowGroup {
             MainView().environmentObject(store)
                 .tint(AppTheme.color(themeColor))
                 .preferredColorScheme(store.snapshot.preferences.appearanceMode == "dark" ? .dark : store.snapshot.preferences.appearanceMode == "light" ? .light : nil)
-                .task {
-                    // Reconcile any widget "marked picked" actions on launch.
-                    store.persist()
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    NativeWebAutoSync.shared.resumeForeground()
+                    if !HomeWidgetSharedStore.pendingPickedIDs().isEmpty { store.persist() }
                     ParcelBackgroundRefresh.scheduleNext()
                     if !didCheckInitialNotificationPermission {
                         didCheckInitialNotificationPermission = true
@@ -161,24 +170,13 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
                         }
                     }
                     clipboardMonitor.checkOnForeground()
-                    // Foreground-only update checks never sign or install an IPA.
-                    Task { await ParcelUpdateCenter.shared.checkOnLaunch() }
-                    _ = await NativeHomeRefresh.refresh()
-                    guard UIApplication.shared.applicationState == .active else { return }
-                    await NativeWebAutoSync.shared.refreshAvailable()
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    await checkForeground()
+                    guard !Task.isCancelled else { return }
+                    await ParcelUpdateCenter.shared.checkOnLaunch()
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
-                        NativeWebAutoSync.shared.resumeForeground()
-                        store.persist()
-                        ParcelBackgroundRefresh.scheduleNext()
-                        clipboardMonitor.checkOnForeground()
-                        Task {
-                            _ = await NativeHomeRefresh.refresh()
-                            guard UIApplication.shared.applicationState == .active else { return }
-                            await NativeWebAutoSync.shared.refreshAvailable()
-                        }
-                    } else if phase == .background {
+                    if phase == .background {
                         NativeWebAutoSync.shared.pauseForBackground()
                         store.persist()
                         ParcelBackgroundRefresh.scheduleNext()
@@ -189,11 +187,7 @@ final class ParcelNotificationDelegate: NSObject, UIApplicationDelegate, UNUserN
                 // the configured refresh interval until the next app switch.
                 .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
                     guard scenePhase == .active else { return }
-                    Task { @MainActor in
-                        _ = await NativeHomeRefresh.refresh()
-                        guard UIApplication.shared.applicationState == .active else { return }
-                        await NativeWebAutoSync.shared.refreshAvailable()
-                    }
+                    Task { await checkForeground() }
                 }
                 .alert(clipboardMonitor.candidate == nil ? "剪贴板识别" :
                        (clipboardMonitor.candidate?.parsed.code.isEmpty == true ?
@@ -256,7 +250,7 @@ private final class ParcelBGTaskCompletion {
         return ids.first { $0.hasSuffix(".refresh") } ?? ""
     }
     private static let enabledKey = "native.bg.refresh.enabled"
-    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+    static var enabled: Bool { RefreshPolicy.mode != .manual && (UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true) }
     static func cancelScheduled() {
         if !identifier.isEmpty { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         UserDefaults.standard.removeObject(forKey: nextScheduledKey)
@@ -299,16 +293,25 @@ private final class ParcelBGTaskCompletion {
         }
         guard !scheduling else { return }
         scheduling = true
-        let parcels = ParcelStore.shared.snapshot.parcels.filter {
-            $0.type == "delivery" && ($0.isPending || $0.isTransit)
+        var activity = RefreshPolicy.Activity.idle
+        for parcel in ParcelStore.shared.snapshot.parcels {
+            let state = ForegroundPolicy.activity(parcel)
+            if state.rawValue < activity.rawValue { activity = state }
+            if activity == .dispatch { break }
+        }
+        let discovery = NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
+            NativeFengchao.hasSession(for: $0.id)
+        }
+        let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled
+        guard discovery || (tracking && activity != .idle) else {
+            scheduling = false
+            cancelScheduled()
+            UserDefaults.standard.set("暂无可在后台查询的账号或运单", forKey: "native.bg.refresh.scheduleStatus")
+            return
         }
         let interval = RefreshPolicy.backgroundDelay(
-            hasPending: parcels.contains(where: { $0.isPending }),
-            hasActive: !parcels.isEmpty,
-            discoveringNew: NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains { NativeFengchao.hasSession(for: $0.id) },
-            nearArrival: parcels.contains { parcel in
-                ["派送中", "正在派送", "即将送达", "到达驿站"].contains { parcel.currentTrackingText.contains($0) }
-            },
+            hasPending: activity == .pending, hasActive: activity != .idle,
+            discoveringNew: discovery, nearArrival: activity == .dispatch,
             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
         )
         // The app may reopen repeatedly while a background request is queued.
@@ -399,6 +402,7 @@ private final class ParcelBGTaskCompletion {
               NativeTracking.publicFallbackEnabled else { return nil }
         let candidates = ParcelStore.shared.snapshot.parcels.filter {
             $0.type == "delivery" && ($0.isTransit || $0.isPending) &&
+            ForegroundPolicy.due(UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid), after: 1800) &&
             ($0.mailNo ?? "").range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil
         }.sorted { $0.uuid < $1.uuid }
         guard !candidates.isEmpty else { return nil }
@@ -406,6 +410,7 @@ private final class ParcelBGTaskCompletion {
         let candidate = candidates[cursor % candidates.count]
         UserDefaults.standard.set((cursor + 1) % candidates.count, forKey: parcelCursorKey)
         guard let mail = candidate.mailNo else { return nil }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.subscription.at." + candidate.uuid)
         do {
             let found = try await NativeTracking.lookup(
                 mail, source: candidate.source, shipperCode: candidate.shipperCode ?? "",
@@ -481,7 +486,8 @@ private final class ParcelBGTaskCompletion {
                 do {
                     _ = try await NativeParcelSync.run(job.platform, accountID: job.account)
                     succeeded += 1
-                } catch { failed += 1 }
+                } catch is NativeSyncDeferred { continue }
+                catch { failed += 1 }
             }
         }
         let summary = "成功 \(succeeded) 项，失败 \(failed) 项，跳过 \(attempted - succeeded - failed) 项"
