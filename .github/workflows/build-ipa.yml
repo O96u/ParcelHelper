@@ -37,7 +37,7 @@ jobs:
   build:
     # Xcode 26's iOS 26 SDK enables the native Liquid Glass navigation bars
     # on iOS 26. Xcode 16 builds retain the old visual style even on iOS 26.
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     outputs:
       release_tag: ${{ steps.version.outputs.release_tag }}
