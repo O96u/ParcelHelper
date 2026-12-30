@@ -63,7 +63,7 @@ import WebKit
 
     static func pddJSON(_ path: String, body: [String: Any]? = nil, referer: String? = nil, accountID: String? = nil) async throws -> [String: Any] {
         guard PddAccountProtection.webAccessAllowed else {
-            throw NativeSyncError.unavailable("已关闭拼多多网页访问，以免影响官方 App 登录。")
+            throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "pdd")
         // Pinduoduo serves its H5 on both yangkeduo.com and pinduoduo.net.

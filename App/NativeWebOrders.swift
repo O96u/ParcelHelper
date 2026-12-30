@@ -180,7 +180,7 @@ private struct WebShipment: Decodable {
 
         // Never start hidden PDD or a user-disabled Taobao source.
         if platform == "pdd" && !PddAccountProtection.webAccessAllowed {
-            queueDecisions[job] = "拼多多网页访问未开启"
+            queueDecisions[job] = "拼多多包裹同步已暂停"
             return false
         }
         if platform == "taobao" &&

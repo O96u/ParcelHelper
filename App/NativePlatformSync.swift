@@ -319,7 +319,7 @@ enum SyncJSON {
             throw NativeSyncError.unavailable("该平台尚未完成 Swift 原生查询适配")
         }
         if id == "pdd" && !PddAccountProtection.webAccessAllowed {
-            throw NativeSyncError.unavailable("拼多多同步已暂停，以保护官方 App 的登录状态。可在拼多多账号详情手动开启。")
+            throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: id)
         let generation = ParcelAccounts.syncGeneration(selected)
