@@ -97,6 +97,68 @@ struct PddOrderSyncPage: View {
     }
 }
 
+// Reuse the full reader's origin checks, session store and route decoder.
+// This reader never opens the order list or writes to the parcel store.
+@MainActor enum PddSingleOrderReader {
+    private static var busy = false
+
+    static func lookup(account: String, order: String, mail: String) async throws -> NativeTrackLookup {
+        let generation = ParcelAccounts.syncGeneration(account)
+        func allowed() -> Bool {
+            UIApplication.shared.applicationState == .active && PddAccountProtection.webAccessAllowed &&
+            ParcelAccounts.canSync("pdd", accountID: account) && ParcelAccounts.syncGeneration(account) == generation
+        }
+        guard allowed(), SyncJSON.isMail(mail), order.range(of: #"^\d{6,}-?\d{6,}$"#, options: .regularExpression) != nil
+        else { throw NativeSyncError.unavailable("无法核对原下单账号或订单信息") }
+        guard !busy else { throw NativeSyncError.unavailable("拼多多单件网页查询进行中，请稍后重试") }
+        busy = true
+        var outcome: PddSyncResult?
+        let reader = PddOrdersWebView.Coordinator(accountID: account, checkpoint: { _ in },
+            onResult: { outcome = $0 }, onProgress: { _ in })
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = ParcelAccounts.webStore(for: "pdd", accountID: account)
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 680), configuration: config)
+        defer {
+            reader.cancel()
+            view.navigationDelegate = nil
+            view.uiDelegate = nil
+            view.stopLoading()
+            busy = false
+        }
+        view.navigationDelegate = reader
+        view.uiDelegate = reader
+        ParcelRunLog.record("拼多多", "使用原下单账号补查单件物流网页")
+        reader.startExisting(view, account: account, target: PddDetectedOrder(orderSn: order,
+            trackingNumber: Parcel.waybill(mail), title: "", status: ""))
+        for _ in 0..<60 {
+            try Task.checkCancellation()
+            guard allowed() else { throw CancellationError() }
+            if let outcome {
+                switch outcome {
+                case .failure(let reason), .partial(_, let reason):
+                    throw NativeSyncError.unavailable(reason)
+                case .success(let rows, _):
+                    guard let row = rows.first, row.orderSn == order,
+                          Parcel.waybill(row.trackingNumber) == Parcel.waybill(mail) else {
+                        throw NativeSyncError.badResponse("网页未取得匹配运单的物流详情")
+                    }
+                    let nodes = row.tracks ?? []
+                    let label = row.latest ?? ""
+                    let status: TrackingStatus? = ShipmentImport.reverseShipment(label) ? .returned : Parcel.trackingStatus(label)
+                    guard !nodes.isEmpty || status != nil else {
+                        throw NativeSyncError.badResponse("网页未返回有效物流节点")
+                    }
+                    ParcelRunLog.record("拼多多", "单件网页核验成功，轨迹 \(nodes.count) 条")
+                    return NativeTrackLookup(mailNo: mail, company: row.company ?? "", shipperCode: "",
+                        latest: label, nodes: nodes, summaryStatus: status, provider: "拼多多订单网页")
+                }
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        throw NativeSyncError.unavailable("拼多多单件物流网页读取超时")
+    }
+}
+
 // The same official order reader powers both the visible manual action and
 // the foreground automatic sync. There are no separate parsing paths.
 struct PddOrdersAutoSyncReader: View {
@@ -112,6 +174,9 @@ struct PddOrdersAutoSyncReader: View {
             guard isStillCurrent(), let accountID,
                   let parcel = PddOrderSyncPage.shipment(order, selected: accountID) else { return }
             onParcel(parcel)
+            if order.status.isEmpty && !parcel.tracks.isEmpty {
+                _ = NativeParcelSync.merge([parcel], notifyNewArrival: false)
+            }
         }) { result in
             guard isStillCurrent() else { return }
             switch result {
@@ -149,7 +214,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
         view.uiDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
         context.coordinator.startDeadline()
-        view.load(URLRequest(url: URL(string: "https://mobile.yangkeduo.com/orders.html")!))
+        context.coordinator.startExisting(view, account: accountID ?? ParcelAccounts.activeID(for: "pdd"))
         return view
     }
     func updateUIView(_ view: WKWebView, context: Context) {}
@@ -161,7 +226,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
         view.stopLoading()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         // Never open PDD's custom-app schemes during an order refresh.
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -192,7 +257,51 @@ private struct PddOrdersWebView: UIViewRepresentable {
 
         private let cursorKey: String
         private let checkpoint: (PddDetectedOrder) -> Void
+        private var checkingExisting = false
+        private var onlyExisting = false
+        private var verified = Set<String>()
+        private var unresolved = Set<String>()
+        private var attemptKeys: [String: String] = [:]
+
+        func startExisting(_ view: WKWebView, account: String, target: PddDetectedOrder? = nil) {
+            checkingExisting = true
+            if let target {
+                onlyExisting = true
+                orders = [target]
+            } else {
+                verified = NativeWebAutoSync.pddLane.completedBeforePause("pdd", account)
+                let defaults = UserDefaults.standard
+                let key = "native.pdd.detailAttempt." + account + "."
+                let candidates = ParcelStore.shared.snapshot.parcels.filter {
+                    ($0.isTransit || $0.isPending) && $0.pddOrder(for: account) != nil &&
+                    SyncJSON.isMail($0.mailNo ?? "") && !self.verified.contains(Parcel.waybill($0.mailNo ?? ""))
+                }
+                let active = Parcel.prioritizedRoutes(candidates) { defaults.double(forKey: key + $0.uuid) }
+                for parcel in active.prefix(5) {
+                    guard let sn = parcel.pddOrder(for: account), let mail = parcel.mailNo else { continue }
+                    let number = Parcel.waybill(mail)
+                    unresolved.insert(number)
+                    attemptKeys[number] = key + parcel.uuid
+                    orders.append(PddDetectedOrder(orderSn: sn, trackingNumber: number,
+                                                   title: parcel.itemTitle ?? "", status: ""))
+                }
+                if !orders.isEmpty { onProgress("优先核验已有包裹，共 \(orders.count) 件") }
+            }
+            stage = .detail
+            next(view)
+        }
+
         private func capture(_ order: PddDetectedOrder) {
+            if checkingExisting {
+                guard !(order.tracks ?? []).isEmpty || !(order.latest ?? "").isEmpty ||
+                      !(order.pickupCode ?? "").isEmpty else { return }
+                verified.insert(Parcel.waybill(order.trackingNumber))
+            }
+            if !(order.tracks ?? []).isEmpty || !(order.latest ?? "").isEmpty ||
+                ShipmentImport.pddCompleted(order.status) || ShipmentImport.reverseShipment(order.status) ||
+                ShipmentImport.cancelledWaybill(order.status) {
+                unresolved.remove(Parcel.waybill(order.trackingNumber))
+            }
             enriched.append(order)
             checkpoint(order)
         }
@@ -275,7 +384,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 }
                 let excluded = Set(terminal.map { $0.orderSn })
                 let filtered = decoded.orders.filter {
-                    !excluded.contains($0.orderSn) &&
+                    !self.verified.contains(Parcel.waybill($0.trackingNumber)) && !excluded.contains($0.orderSn) &&
                     !["待付款", "等待付款", "未支付", "待分享", "待成团", "拼团中", "待使用", "待发货", "售后中", "退款中"].contains($0.status) &&
                     !$0.orderSn.isEmpty &&
                     !$0.status.contains("已关闭") &&
@@ -290,7 +399,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 for order in terminal where SyncJSON.isMail(order.trackingNumber) {
                     self.capture(order)
                 }
-                if filtered.isEmpty && !self.enriched.isEmpty {
+                if filtered.isEmpty && (!self.enriched.isEmpty || !self.verified.isEmpty) {
                     self.conclude(.success(self.enriched, decoded.orders.count))
                     return
                 }
@@ -318,7 +427,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 self.orders = priority
                 if !rest.isEmpty {
                     let first = UserDefaults.standard.integer(forKey: self.cursorKey) % rest.count
-                    let batch = (Array(rest[first...]) + Array(rest[..<first])).prefix(10 - priority.count)
+                    let batch = (Array(rest[first...]) + Array(rest[..<first])).prefix(min(10 - priority.count, 2))
                     self.orders.append(contentsOf: batch)
                     UserDefaults.standard.set((first + batch.count) % rest.count, forKey: self.cursorKey)
                 }
@@ -331,6 +440,16 @@ private struct PddOrdersWebView: UIViewRepresentable {
         private func next(_ view: WKWebView) {
             guard !finished else { return }
             if cursor >= orders.count {
+                if checkingExisting && !onlyExisting {
+                    checkingExisting = false
+                    stage = .list
+                    orders = []
+                    cursor = 0
+                    requestID += 1
+                    onProgress("已有包裹核验完成，取得有效数据 \(verified.count) 件，继续发现新订单")
+                    view.load(URLRequest(url: URL(string: "https://mobile.yangkeduo.com/orders.html")!))
+                    return
+                }
                 if enriched.isEmpty && orders.contains(where: { $0.shipped }) {
                     conclude(.failure("发现已发货订单，但未读取到有效运单，请检查网页登录状态"))
                 } else {
@@ -339,6 +458,9 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 return
             }
             let order = orders[cursor]
+            if checkingExisting, let key = attemptKeys[order.trackingNumber] {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
+            }
             onProgress("购物订单：正在查询 \(cursor + 1)/\(orders.count) 笔订单的物流详情")
             let sn = order.orderSn
             guard sn.range(of: #"^\d{6,}-?\d{6,}$"#, options: .regularExpression) != nil else {
@@ -359,7 +481,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
             let index = cursor
             let sn = orders[index].orderSn
             view.callAsyncJavaScript(Self.webAPI + Self.packageDetailsJS,
-                arguments: ["checkSplit": !splitChecked.contains(sn), "orderSn": sn],
+                arguments: ["checkSplit": !checkingExisting && !splitChecked.contains(sn), "orderSn": sn,
+                            "targetMail": checkingExisting ? orders[index].trackingNumber : ""],
                 in: nil, in: .page) { [weak self, weak view] result in
                 guard let self, let view, !self.finished, self.requestID == version,
                       self.cursor == index, index < self.orders.count else { return }
@@ -374,8 +497,15 @@ private struct PddOrdersWebView: UIViewRepresentable {
                         self.conclude(.failure("拼多多物流详情需要官方安全验证，请先在拼多多 App 完成验证"))
                         return
                     }
-                    if !detail.mailNo.isEmpty { p.trackingNumber = detail.mailNo }
-                    if self.splitChecked.insert(sn).inserted {
+                    if self.checkingExisting {
+                        guard Parcel.waybill(detail.mailNo) == Parcel.waybill(p.trackingNumber) else {
+                            self.onProgress("已有订单网页未返回匹配运单，跳过本条")
+                            self.cursor += 1
+                            self.next(view)
+                            return
+                        }
+                    } else if self.splitChecked.insert(sn).inserted {
+                        if !detail.mailNo.isEmpty { p.trackingNumber = detail.mailNo }
                         for mail in detail.extraMails where self.orders.count < 14 {
                             guard SyncJSON.isMail(mail), mail != p.trackingNumber,
                                   !self.orders.contains(where: { $0.trackingNumber == mail }) else { continue }
@@ -383,7 +513,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                             self.orders.append(PddDetectedOrder(orderSn: sn, trackingNumber: mail,
                                                                 title: p.title, status: p.status, orderTime: p.orderTime))
                         }
-                    } else if detail.mailNo.isEmpty || p.trackingNumber != self.orders[index].trackingNumber {
+                    } else if detail.mailNo.isEmpty || Parcel.waybill(detail.mailNo) != Parcel.waybill(p.trackingNumber) {
                         // Only retain the verified split number if the page showed another route.
                         self.capture(self.orders[index])
                         self.cursor += 1
@@ -399,6 +529,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
                         p.latest = detail.latest.isEmpty ? nil : detail.latest
                     }
                     p.tracks = detail.tracks
+                } else if self.checkingExisting {
+                    self.onProgress("已有包裹物流网页解析失败")
                 }
                 if p.trackingNumber.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
                     (!(p.pickupCode ?? "").isEmpty && !(p.station ?? "").isEmpty) {
@@ -411,7 +543,10 @@ private struct PddOrdersWebView: UIViewRepresentable {
         private func conclude(_ result: PddSyncResult) {
             guard !finished else { return }
             finished = true
-            if case .failure(let reason) = result, !enriched.isEmpty {
+            if case .success = result, !unresolved.isEmpty {
+                let reason = "仍有 \(unresolved.count) 件已有包裹未取得有效物流，可手动重试"
+                onResult(enriched.isEmpty ? .failure(reason) : .partial(enriched, reason))
+            } else if case .failure(let reason) = result, !enriched.isEmpty {
                 onResult(.partial(enriched, reason))
             } else {
                 onResult(result)
@@ -538,6 +673,13 @@ private struct PddOrdersWebView: UIViewRepresentable {
           // Some detail pages wrap shipping in a nested page model.
           var expected=new URL(location.href).searchParams.get('order_sn');
           if(expected&&expected!==orderSn)throw new Error('Unexpected order');
+          var target=typeof targetMail==='string'?targetMail.trim().toUpperCase():'';
+          function matchesTarget(ship){
+            if(!target)return true;
+            if(location.origin!=='https://mobile.yangkeduo.com'||expected!==orderSn)return false;
+            var sn=ship.order_sn||ship.orderSn;
+            return (!sn||String(sn)===orderSn)&&String(ship.trackingNumber||ship.tracking_number||ship.mailNo||ship.mail_no||'').trim().toUpperCase()===target;
+          }
           var seen=new WeakSet(),budget=3000;
           function findShipping(obj,depth){
             if(!obj||typeof obj!=='object'||depth>10||budget--<=0||seen.has(obj))return;
@@ -545,7 +687,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
             var sn=obj.order_sn||obj.orderSn;
             if(expected&&sn&&String(sn)!==expected)return;
             var ship=obj.shipping;
-            if(ship&&(ship.trackingNumber||ship.tracking_number||ship.mailNo||ship.mail_no))return ship;
+            if(ship&&matchesTarget(ship)&&(ship.trackingNumber||ship.tracking_number||ship.mailNo||ship.mail_no))return ship;
             if(Array.isArray(obj))return;
             var keys=Object.keys(obj).slice(0,80);
             for(var i=0;i<keys.length;i++){
@@ -553,13 +695,14 @@ private struct PddOrdersWebView: UIViewRepresentable {
               if(match)return match;
             }
           }
-          if(!(sh.trackingNumber||sh.tracking_number||sh.mailNo||sh.mail_no)){
+          if(!matchesTarget(sh)||!(sh.trackingNumber||sh.tracking_number||sh.mailNo||sh.mail_no)){
             sh=findShipping(raw,0)||findShipping(window.__INITIAL_STATE__,0)||findShipping(nextState(),0)||sh;
           }
-          var cabinet=store.cabinetData||store.cabinet_data||{},body=document.body&&document.body.innerText||'';
+          var primary=trace.shipping||store.shipping;
+          var cabinet=target&&primary!==sh?{}:(store.cabinetData||store.cabinet_data||{}),body=document.body&&document.body.innerText||'';
           function string(x){return x==null?'':String(x)}
           var mail=string(sh.trackingNumber||sh.tracking_number||sh.mailNo||sh.mail_no||'');
-          if(!mail){var m=body.match(/(?:运单号|快递单号|物流单号)[:：\s]*([A-Za-z0-9-]{8,})/);if(m)mail=m[1]}
+          if(!target&&!mail){var m=body.match(/(?:运单号|快递单号|物流单号)[:：\s]*([A-Za-z0-9-]{8,})/);if(m)mail=m[1]}
           var route=[sh.traces,sh.traceList,sh.trace_list].find(x=>Array.isArray(x)&&x.length)||[];
           var rows=route.filter(Boolean).map(function(t){
             var stamp=string(t.timestamp);
@@ -569,7 +712,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
           var forecast=sh.timeForecast||sh.time_forecast||{};
           var latest=string(forecast.traceStatusDesc||forecast.trace_status_desc||forecast.orderDetailStatusDesc||forecast.order_detail_status_desc||(rows[0]&&rows[0].text)||'');
           var login=location.pathname==='/login.html'||/登录后查看|请登录|手机登录/.test(body.slice(0,500));
-          var blocked=/安全验证|滑块验证|人机验证/.test(body.slice(0,1000));
+          var blocked=/安全验证|滑块验证|人机验证|访问过于频繁/.test(body.slice(0,1000));
           var jump=trace.packageInfoJumpUrl||store.packageInfoJumpUrl||sh.packageInfoJumpUrl;
           var extra=new Set();
           if(checkSplit&&jump&&mail&&expected===orderSn&&!login&&!blocked){
@@ -592,7 +735,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
           }
           return JSON.stringify({
             login:login,blocked:blocked,extraMails:Array.from(extra),
-            mailNo:mail,
+            mailNo:matchesTarget(sh)?mail:"",
             company:string(sh.shippingName||sh.shipping_name||''),
             pickupCode:string(cabinet.code||''),
             station:string(cabinet.companyName||cabinet.address||''),

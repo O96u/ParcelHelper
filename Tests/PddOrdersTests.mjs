@@ -3,18 +3,30 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../App/PddOrderSync.swift', import.meta.url), 'utf8');
-async function read(name, window = {}, innerText = '', pathname = '/orders.html', attrs = [], request = async () => null, origin = 'https://mobile.yangkeduo.com') {
+async function read(name, window = {}, innerText = '', pathname = '/orders.html', attrs = [], request = async () => null, origin = 'https://mobile.yangkeduo.com', targetMail = '') {
   const script = source.split('private static let ' + name + ' = #"""')[1].split('"""#')[0];
   const document = { body: { innerText }, querySelectorAll: selector =>
     selector === '[data-order-sn]' ? attrs.map(row => ({getAttribute: key => row[key]})) : [] };
   const api=source.split('private static let webAPI = #"""')[1].split('"""#')[0];
   window.top=window;
-  const context={window,document,location:{origin,pathname,href:origin+pathname+'?order_sn=261229-123456'},
+  const context={window,document,targetMail,location:{origin,pathname,href:origin+pathname+'?order_sn=261229-123456'},
     URL,AbortController,setTimeout,clearTimeout,allowFallback:true,checkSplit:true,orderSn:'261229-123456',
     fetch:async (url,options)=>({ok:true,json:()=>request(url,options)})};
   return JSON.parse(await vm.runInNewContext('(async()=>{'+api+script+'})()',context));
 }
 const list = 'orderListJS', detail = 'packageDetailsJS';
+// Existing waybills use the original account's single detail page, never a sibling package.
+const existing = (store,origin='https://mobile.yangkeduo.com') =>
+  read(detail,{rawData:{store}},'运单号：SF123456789','/goods_express.html',[],async()=>null,origin,'SF123456789');
+const sibling = {trackingNumber:'SF999999999',traces:[{info:'运输中'}]};
+assert.equal((await existing({shipping:sibling})).mailNo,'');
+assert.equal((await existing({shipping:{orderSn:'261229-123457',trackingNumber:'SF123456789'}})).mailNo,'');
+assert.equal((await existing({shipping:{trackingNumber:'SF123456789'}},'https://example.org')).mailNo,'');
+const matched = await existing({shipping:sibling, cabinetData:{code:'12-34'}, current:{orderSn:'261229-123456',
+  shipping:{trackingNumber:'SF123456789',traces:[{timestamp:1799999000,info:'已由【门口】签收'}]}}});
+assert.equal(matched.mailNo,'SF123456789');
+assert.equal(matched.pickupCode,'');
+assert.equal(matched.tracks[0].text,'已由【门口】签收');
 const result = await read(list, {
   rawData: {store: {orders: [{orderSn:'261229-123456', orderStatusDesc:'待收货'}]}},
   __INITIAL_STATE__: {orders: [{order_sn:'261229-123457', status_desc:'运输中'}]}

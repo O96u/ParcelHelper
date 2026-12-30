@@ -65,6 +65,15 @@ private struct WebShipment: Decodable {
 }
 @MainActor final class NativeWebAutoSync: ObservableObject {
     static let shared = NativeWebAutoSync()
+    // Two bounded lanes. Each account still has exactly one queue owner.
+    static let pddLane = NativeWebAutoSync(isPddLane: true)
+    private let isPddLane: Bool
+    private var localCount: Int { pending.count + (activePlatform == nil ? 0 : 1) }
+    static var prioritizedPlatforms: [String] {
+        let active = ParcelStore.shared.snapshot.parcels.filter { $0.isTransit || $0.isPending }
+        let known = Set(active.compactMap { $0.source })
+        return platforms.filter { known.contains($0) } + platforms.filter { !known.contains($0) }
+    }
     static let platforms = ["jd", "taobao", "pdd", "mistore", "vmall", "douyin"]
     @Published private(set) var activePlatform: String?
     @Published private(set) var activeAccountID: String?
@@ -78,7 +87,13 @@ private struct WebShipment: Decodable {
     // A WebKit task may time out after some orders were already parsed.
     // Keep verified parcels for the *current generation*, never discard them.
     private var partialPackages: [NativeSyncParcel] = []
+    private var resumed: [String: Set<String>] = [:]
+    func completedBeforePause(_ platform: String, _ account: String) -> Set<String> {
+        resumed[platform + "|" + account] ?? []
+    }
     func cancelAccount(_ accountID: String) {
+        if !isPddLane { Self.pddLane.cancelAccount(accountID) }
+        resumed = resumed.filter { !$0.key.hasSuffix("|" + accountID) }
         pending.removeAll { $0.hasSuffix("|" + accountID) }
         automatic = automatic.filter { !$0.hasSuffix("|" + accountID) }
         guard activeAccountID == accountID else { SyncProgress.shared.finishIfIdle(); return }
@@ -92,9 +107,10 @@ private struct WebShipment: Decodable {
         DispatchQueue.main.async { [weak self] in self?.startNext() }
     }
 
-    private init() {}
+    private init(isPddLane: Bool = false) { self.isPddLane = isPddLane }
 
     func pauseForBackground() {
+        if !isPddLane { Self.pddLane.pauseForBackground() }
         foregroundPaused = true
         guard let platform = activePlatform, let accountID = activeAccountID else { return }
         timeoutTask?.cancel()
@@ -104,7 +120,15 @@ private struct WebShipment: Decodable {
            platform != "pdd" || PddAccountProtection.webAccessAllowed {
             var captured = partialPackages
             for index in captured.indices { captured[index].accountID = accountID }
-            if !captured.isEmpty { _ = NativeParcelSync.merge(captured, notifyNewArrival: false) }
+            if !captured.isEmpty {
+                _ = NativeParcelSync.merge(captured, notifyNewArrival: false)
+                for row in captured where !row.tracks.isEmpty {
+                    let id = platform == "pdd" ? Parcel.waybill(row.mailNo) : row.orderID
+                    if !id.isEmpty { resumed[job, default: []].insert(id) }
+                }
+            }
+            UserDefaults.standard.removeObject(forKey: "native.web.completed." + job)
+            UserDefaults.standard.removeObject(forKey: "native.web.autosync.at." + platform + "." + accountID)
             if !activeAutomatic || RefreshPolicy.mode != .manual {
                 if activeAutomatic { automatic.insert(job) }
                 if !pending.contains(job) { pending.insert(job, at: 0) }
@@ -121,16 +145,22 @@ private struct WebShipment: Decodable {
     }
 
     func resumeForeground() {
+        if !isPddLane { Self.pddLane.resumeForeground() }
         foregroundPaused = false
         startNext()
     }
 
     func lastQueueDecision(_ platform: String, accountID: String) -> String {
-        queueDecisions[platform + "|" + accountID] ?? "当前账号尚未加入同步队列"
+        if !isPddLane && platform == "pdd" { return Self.pddLane.lastQueueDecision(platform, accountID: accountID) }
+        return queueDecisions[platform + "|" + accountID] ?? "当前账号尚未加入同步队列"
     }
 
     private func recordOutcome(platform: String, accountID: String?, success: Bool) {
         guard let accountID else { return }
+        resumed.removeValue(forKey: platform + "|" + accountID)
+        if success {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.web.autosync.at." + platform + "." + accountID)
+        }
         let prefix = "native.web.retry." + platform + "." + accountID
         if success {
             UserDefaults.standard.removeObject(forKey: prefix + ".failures")
@@ -149,7 +179,7 @@ private struct WebShipment: Decodable {
         startNext()
         guard RefreshPolicy.mode != .manual, ForegroundPolicy.due(lastSweep, after: 295) else { return }
         lastSweep = Date().timeIntervalSince1970
-        for platform in Self.platforms {
+        for platform in Self.prioritizedPlatforms {
             if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
             if platform == "taobao" && UserDefaults.standard.object(forKey: "native.platform.enabled.taobao") as? Bool == false { continue }
             for profile in ParcelAccounts.accounts(for: platform) {
@@ -163,9 +193,10 @@ private struct WebShipment: Decodable {
 
     private var lastSweep: TimeInterval = 0
     private var automatic = Set<String>()
-    var remaining: Int { pending.count + (activePlatform == nil ? 0 : 1) }
+    var remaining: Int { localCount + (isPddLane ? 0 : Self.pddLane.localCount) }
 
     func removeAutomaticJobs() {
+        if !isPddLane { Self.pddLane.removeAutomaticJobs() }
         pending.removeAll { automatic.contains($0) }
         automatic.removeAll()
         SyncProgress.shared.finishIfIdle()
@@ -173,6 +204,9 @@ private struct WebShipment: Decodable {
 
     @discardableResult
     func request(_ platform: String, force: Bool = false, accountID: String? = nil) async -> Bool {
+        if !isPddLane && platform == "pdd" {
+            return await Self.pddLane.request(platform, force: force, accountID: accountID)
+        }
         guard !foregroundPaused, UIApplication.shared.applicationState == .active,
               Self.platforms.contains(platform) else { return false }
         let selected = accountID ?? ParcelAccounts.activeID(for: platform)
@@ -218,11 +252,11 @@ private struct WebShipment: Decodable {
             if force { ParcelRunLog.record(platform, "购物订单正在读取或排队，本次不重复启动") }
             return true
         }
-        let elapsed = now - UserDefaults.standard.double(forKey: key)
+        let elapsed = now - UserDefaults.standard.double(forKey: "native.web.completed." + job)
         if force && elapsed >= 0 && elapsed < 30 {
             let remaining = Int(ceil(30 - elapsed))
             queueDecisions[job] = "30 秒防重复：约 \(max(1, remaining)) 秒后可重试"
-            ParcelRunLog.record(platform, "手动同步防重复：30 秒内已有请求")
+            ParcelRunLog.record(platform, "手动同步防重复：30 秒内已成功完成")
             return false
         }
         if !force && !ForegroundPolicy.due(UserDefaults.standard.double(forKey: key),
@@ -230,7 +264,8 @@ private struct WebShipment: Decodable {
             queueDecisions[job] = "未达到前台自动刷新间隔"
             return false
         }
-        UserDefaults.standard.set(now, forKey: key)
+        resumed.removeValue(forKey: job)
+        UserDefaults.standard.removeObject(forKey: "native.web.completed." + job)
         if !force { automatic.insert(job) }
         pending.append(job)
         queueDecisions[job] = "已加入网页同步队列，结果稍后写入包裹"
@@ -325,11 +360,12 @@ private struct WebShipment: Decodable {
             UserDefaults.standard.set(message, forKey: "native.pdd.orders.result." + accountID)
             recordOutcome(platform: "pdd", accountID: activeAccountID, success: succeeded)
         }
-        if !succeeded, retained, let accountID = activeAccountID {
+        if !succeeded, retained, partialPackages.isEmpty, let accountID = activeAccountID {
             Task { await ParcelNotifications.notifySyncFailure(
                 platform: "pdd", accountID: accountID, scope: "购物订单") }
         }
         if succeeded && retained {
+            if let id = activeAccountID { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.web.completed.pdd|" + id) }
             let syncedAt = Date().timeIntervalSince1970
             UserDefaults.standard.set(syncedAt,
                                       forKey: "native.sync.success.pdd")
@@ -398,6 +434,7 @@ private struct WebShipment: Decodable {
                 "：读取有效物流 \(scoped.count) 件，新增或更新 \(merged) 件" +
                 (failure == nil ? "；已完成或重复包裹不会作为新件导入" : "；已保留有效结果"))
             if failure == nil {
+                UserDefaults.standard.set(syncedAt, forKey: "native.web.completed." + platform + "|" + accountID)
                 if merged == 0 { ParcelStore.shared.publishWidgetTimestamp() }
                 UserDefaults.standard.set(true, forKey: baselineKey)
                 UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + platform)
@@ -428,7 +465,16 @@ private struct WebShipment: Decodable {
 }
 
 struct NativeWebAutoSyncHost: View {
-    @ObservedObject private var sync = NativeWebAutoSync.shared
+    var body: some View {
+        ZStack {
+            WebOrderLane(sync: .shared)
+            WebOrderLane(sync: .pddLane)
+        }
+    }
+}
+
+private struct WebOrderLane: View {
+    @ObservedObject var sync: NativeWebAutoSync
 
     var body: some View {
         Group {
@@ -1207,18 +1253,30 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                 let cursorKey = "native.web.orderCursor." + self.platform + "." + (self.accountID ?? "default")
                 let cursor = eligible.isEmpty ? 0 : max(0, UserDefaults.standard.integer(forKey: cursorKey)) % eligible.count
                 let rotated = Array(eligible.dropFirst(cursor)) + Array(eligible.prefix(cursor))
+                let owner = self.accountID ?? ParcelAccounts.activeID(for: self.platform)
+                let prefix = (owner == ParcelAccounts.legacyID(self.platform) ? self.platform : self.platform + ":" + owner) + ":"
+                let activeIDs = Set(ParcelStore.shared.snapshot.parcels.filter { $0.isTransit || $0.isPending }.flatMap { $0.allOrderIDs })
+                let active = rotated.filter { activeIDs.contains(prefix + $0.id) }
+                let other = rotated.filter { !activeIDs.contains(prefix + $0.id) }
                 if self.platform == "jd" {
                     // Preserve all verified active summaries before applying the detail-query budget.
                     for order in eligible where order.verified == true {
                         self.preserveJDOrderSummary(order)
                     }
                 }
-                self.orders = Array(rotated.prefix(limit))
+                let done = NativeWebAutoSync.shared.completedBeforePause(self.platform, owner)
+                self.orders = Array((active + other).filter { !done.contains($0.id) }.prefix(limit))
+                if self.orders.isEmpty && !eligible.isEmpty && !done.isEmpty {
+                    self.finished = true
+                    self.onComplete(self.loaded, nil)
+                    return
+                }
                 UserDefaults.standard.set(eligible.isEmpty ? 0 : (cursor + self.orders.count) % eligible.count, forKey: cursorKey)
                 self.record("筛选后可查询 \(self.orders.count) 笔订单")
-                if self.orders.isEmpty && result.structured == true && self.usedJDFallback {
+                if self.platform == "jd" && self.orders.isEmpty && result.structured == true && self.usedJDFallback {
                     self.record("官方结构化订单列表已返回，但没有传统快递或待取订单；不把秒送等 DOM 内容误当快递")
-                    self.complete("京东官方订单列表没有可导入的传统物流订单。请在京东核对是否为秒送、虚拟商品或已完成订单。")
+                    self.finished = true
+                    self.onComplete(self.loaded, nil)
                     return
                 }
                 if self.orders.isEmpty {

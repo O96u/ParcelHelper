@@ -240,7 +240,7 @@ struct NativeTrackLookup {
     static func lookup(_ mailRaw:String, source:String?=nil, shipperCode:String="",
                        phone:String="", accountIDs: [String] = [],
                        pddLookups: [String: PddStationReference] = [:], backgroundOnly: Bool = false,
-                       newerThan: Date? = nil, bypassCache: Bool = false) async throws -> NativeTrackLookup {
+                       newerThan: Date? = nil, bypassCache: Bool = false, webParcel: Parcel? = nil) async throws -> NativeTrackLookup {
         let mail=mailRaw.trimmingCharacters(in:.whitespacesAndNewlines)
             .replacingOccurrences(of:" ",with:"")
         guard mail.range(of:#"^[A-Za-z0-9-]{8,40}$"#,options:.regularExpression) != nil else {
@@ -273,10 +273,24 @@ struct NativeTrackLookup {
 
         // Query the parcel's own authorized platform before external APIs.
         // This retains the original account context for friends' parcels.
+        var blockedAccounts = Set<String>()
+        var sourceFailure: NativeSyncError?
         if !backgroundOnly, let native = await NativeParcelSync.lookupShipment(
-            mail, source: source, accountIDs: accountIDs, pddLookups: pddLookups, newerThan: newerThan) {
+            mail, source: source, accountIDs: accountIDs, pddLookups: pddLookups, newerThan: newerThan, onPddFailure: { id, failure in
+                switch failure {
+                case .verify:
+                    blockedAccounts.insert(id)
+                    sourceFailure = .verify("拼多多需要官方安全验证，请在账号授权页完成验证。")
+                case .noLogin:
+                    blockedAccounts.insert(id)
+                    sourceFailure = .noLogin("拼多多登录会话已失效，请重新授权。")
+                default: break
+                }
+            }) {
             try Task.checkCancellation()
-            if usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil) {
+            let unchanged = newerThan != nil && TrackMerge.latest(native.nodes).flatMap { TrackMerge.date($0.time) } == newerThan
+            let checkWeb = native.provider == "拼多多" && unchanged && webParcel?.isTransit == true
+            if !checkWeb && (usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil)) {
                 ParcelRunLog.record("物流查询", "来源平台返回 \(native.nodes.count) 条真实物流节点")
                 if !backgroundOnly { remember(mail) }
                 return native
@@ -284,6 +298,26 @@ struct NativeTrackLookup {
             retain(native)
         }
 
+
+        // Only the original shopping account can open its order page.
+        // Station references alone never authorize an order lookup.
+        if !backgroundOnly, let parcel = webParcel, PddAccountProtection.webAccessAllowed,
+           let owner = accountIDs.first(where: { !blockedAccounts.contains($0) &&
+               parcel.pddOrder(for: $0) != nil && ParcelAccounts.canSync("pdd", accountID: $0) }),
+           let sn = parcel.pddOrder(for: owner) {
+            do {
+                let page = try await PddSingleOrderReader.lookup(account: owner, order: sn, mail: mail)
+                try Task.checkCancellation()
+                if usable(page) || (page.nodes.isEmpty && page.summaryStatus != nil) {
+                    remember(mail)
+                    return page
+                }
+                retain(page)
+            } catch let error as NativeSyncError {
+                sourceFailure = error
+                ParcelRunLog.record("拼多多", "单件网页：" + error.localizedDescription, level: "警告")
+            }
+        }
 
         // Only explicitly configured API services run after platform lookup.
         try Task.checkCancellation()
@@ -352,6 +386,7 @@ struct NativeTrackLookup {
             if !backgroundOnly { remember(mail) }
             return statusOnly
         }
+        if let sourceFailure { throw sourceFailure }
         let detail = failures.isEmpty ? "" :
             "；" + failures.prefix(3).joined(separator: "；")
         if !publicFallbackEnabled && !isConfigured && !isKuaidi100Configured {

@@ -240,6 +240,22 @@ enum ParcelRunLog {
         precondition(Parcel.trackingStatus("已由指定地点签收") == .signed)
         precondition(!Parcel.confirmsDropoff("已由【门口】签收失败"))
         precondition(!Parcel.confirmsDropoff("已由【驿站】签收，请取件"))
+        // The native lookup must report an empty response to the foreground fallback.
+        Sync.response = [:]
+        var missingAccounts: [String] = []
+        let noRoute = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer"],
+            onPddFailure: { account, error in
+                if case .badResponse = error { missingAccounts.append(account) }
+            })
+        precondition(noRoute == nil && missingAccounts == ["buyer"])
+        var pendingParcel = Parcel()
+        pendingParcel.arrivedAt = 1
+        let attempted = Parcel()
+        let waiting = Parcel()
+        let prioritized = Parcel.prioritizedRoutes([pendingParcel, doorstep, attempted, waiting]) {
+            $0.uuid == attempted.uuid ? 1 : 0
+        }
+        precondition(prioritized.map(\.uuid) == [waiting.uuid, attempted.uuid, pendingParcel.uuid])
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

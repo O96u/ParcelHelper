@@ -136,7 +136,7 @@ import UIKit
             let source = parcel.source ?? ""
             let key = "native.subscription.at." + parcel.uuid
             let stalePdd = source == "pdd" && PddAccountProtection.webAccessAllowed &&
-                parcel.needsRouteRefresh() && parcel.trackingAccountIDs.contains { id in
+                (force || parcel.needsRouteRefresh()) && parcel.trackingAccountIDs.contains { id in
                     ParcelAccounts.canSync("pdd", accountID: id) &&
                     UserDefaults.standard.double(forKey: "native.sync.retryAfter.pdd." + id) <= Date().timeIntervalSince1970
                 }
@@ -145,9 +145,10 @@ import UIKit
                   (source == "jd" && fallbackAvailable) else { return false }
             let state = ForegroundPolicy.activity(parcel)
             return state != .idle &&
-                ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 30 : ForegroundPolicy.delay(state))
+                ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 0 : ForegroundPolicy.delay(state))
         }.sorted {
-            UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid) <
+            if $0.isTransit != $1.isTransit { return $0.isTransit }
+            return UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid) <
             UserDefaults.standard.double(forKey: "native.subscription.at." + $1.uuid)
         }
         var updated = 0
@@ -222,6 +223,7 @@ import UIKit
     }
 
     private static func performRefresh(force: Bool) async -> [String] {
+        let subscriptions = await refreshSubscriptions(force: force)
         var lanes = [[Job](), [Job]()]
         let defaults = UserDefaults.standard
         for id in NativeParcelSync.platforms {
@@ -253,7 +255,6 @@ import UIKit
         let (firstReports, secondReports) = await (first, second)
         var reports = firstReports + secondReports
         guard UIApplication.shared.applicationState == .active, force || RefreshPolicy.mode != .manual else { return reports }
-        let subscriptions = await refreshSubscriptions(force: force)
         if subscriptions > 0 { reports.append("已更新订阅物流 \(subscriptions) 件") }
         if force || !reports.isEmpty {
             ParcelBackgroundRefresh.scheduleNext()
@@ -267,7 +268,7 @@ import UIKit
     private static var active: Task<[String], Never>?
     static func refreshAll() async -> [String] {
         if let active { return await active.value }
-        if SyncProgress.shared.collecting { return ["网页订单仍在同步，未重复提交。"] }
+        // Per-account queue ownership coalesces running jobs while allowing interrupted ones to retry.
         let worker = Task { @MainActor () -> [String] in
             SyncProgress.shared.startManual()
             defer {
@@ -277,7 +278,7 @@ import UIKit
             let web = NativeWebAutoSync.shared
             var queued = 0
             async let native = NativeHomeRefresh.refresh(force: true)
-            for platform in NativeWebAutoSync.platforms {
+            for platform in NativeWebAutoSync.prioritizedPlatforms {
                 if platform == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
                 for account in await ParcelAccounts.authorizedAccounts(for: platform) {
                     if await web.request(platform, force: true, accountID: account.id) {

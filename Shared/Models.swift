@@ -346,6 +346,16 @@ struct Parcel: Codable, Identifiable, Hashable {
             !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
+    // Rotate within each group so failed lookups cannot monopolize a short foreground session.
+    static func prioritizedRoutes(_ parcels: [Parcel], lastAttempt: (Parcel) -> Double) -> [Parcel] {
+        parcels.filter { $0.isTransit || $0.isPending }.sorted { a, b in
+            if a.isTransit != b.isTransit { return a.isTransit }
+            let first = lastAttempt(a), second = lastAttempt(b)
+            if first != second { return first < second }
+            return (a.trackUpdatedAt ?? 0) < (b.trackUpdatedAt ?? 0)
+        }
+    }
+
     func needsRouteRefresh(at now: Date = Date()) -> Bool {
         guard isTransit || isPending else { return false }
         guard let updated = trackUpdatedAt else { return true }

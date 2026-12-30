@@ -1056,7 +1056,8 @@ enum SyncJSON {
     static func lookupShipment(_ mail: String, source: String? = nil,
                                accountIDs: [String] = [],
                                pddLookups: [String: PddStationReference] = [:],
-                               newerThan: Date? = nil) async -> NativeTrackLookup? {
+                               newerThan: Date? = nil,
+                               onPddFailure: ((String, NativeSyncError) -> Void)? = nil) async -> NativeTrackLookup? {
         // A linked station may be the only source of the code, while a
         // different account or platform holds the complete route.
         let manual = source == nil || source == ""
@@ -1075,12 +1076,29 @@ enum SyncJSON {
                 let result: NativeTrackLookup
                 if platform == "pdd" {
                     let ref = pddLookups[id]
-                    guard let detail = try? await pddTrack(mail, accountID: id,
-                        orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? ""),
-                        !detail.nodes.isEmpty || detail.status != nil else { continue }
-                    result = NativeTrackLookup(mailNo: mail, company: detail.company,
-                        shipperCode: "", latest: detail.latest, nodes: detail.nodes,
-                        summaryStatus: detail.status, provider: "拼多多")
+                    do {
+                        let detail = try await pddTrack(mail, accountID: id,
+                            orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? "")
+                        guard !detail.nodes.isEmpty || detail.status != nil else {
+                            throw NativeSyncError.badResponse("未返回可用轨迹")
+                        }
+                        result = NativeTrackLookup(mailNo: mail, company: detail.company,
+                            shipperCode: "", latest: detail.latest, nodes: detail.nodes,
+                            summaryStatus: detail.status, provider: "拼多多")
+                    } catch {
+                        if Task.isCancelled { return nil }
+                        let failure = error as? NativeSyncError ?? .unavailable("请求失败")
+                        let phase: String
+                        switch failure {
+                        case .verify: phase = "需要官方验证"
+                        case .noLogin: phase = "登录会话无效"
+                        case .badResponse: phase = "返回为空、运单不匹配或解析失败"
+                        case .unavailable: phase = "请求失败或服务不可用"
+                        }
+                        ParcelRunLog.record("拼多多", "单件接口：" + phase, level: "警告")
+                        onPddFailure?(id, failure)
+                        continue
+                    }
                 } else {
                     guard let detail = await cainiaoTrack(mail, accountID: id),
                           !detail.nodes.isEmpty || !detail.status.isEmpty else { continue }
