@@ -30,6 +30,31 @@ enum TrackingStatus: String, Codable, Hashable, Sendable {
     }
 }
 
+enum ShipmentImport {
+    static func finishedOrder(_ status: String) -> Bool {
+        let value = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 确认收货 is also an available action on a shipment in transit.
+        return ["交易成功", "已完成", "已确认收货", "已收货", "已取件"].contains(where: value.contains)
+            || ["accomplish", "completed"].contains(value.lowercased())
+    }
+
+    static func stale(events: [Date?], now: Date = Date()) -> Bool {
+        // Only gate initial discovery. Missing dates are not evidence of age.
+        guard let last = events.compactMap({ $0 }).max() else { return false }
+        return now.timeIntervalSince(last) > 30 * 86400
+    }
+
+    static func cainiaoState(raw: String, label: String, station: Bool,
+                             signed: Date?) -> TrackingStatus? {
+        if Parcel.confirmsRecipientPickup(label) || label == "已取件" { return .picked }
+        if raw == "SIGN" || Parcel.confirmsPersonalSignature(label) { return .signed }
+        if label.contains("待取") || Parcel.isStationArrival(label) { return .pending }
+        if raw == "AGENT_SIGN" { return station ? .pending : .signed }
+        if signed != nil { return .signed }
+        return TrackingStatus(logisticsLabel: label)
+    }
+}
+
 struct TrackNode: Codable, Hashable, Identifiable, Sendable {
     var time: String
     var text: String
@@ -63,7 +88,7 @@ enum TrackMerge {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm"] {
+        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd"] {
             formatter.dateFormat = format
             if let date = formatter.date(from: value) { return date }
         }

@@ -1198,7 +1198,7 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     if order.summaryStatus == .picked || order.summaryStatus == .signed || order.summaryStatus == .delivered {
                         return false
                     }
-                    return !["退款", "已关闭", "已完成", "交易成功", "已收货", "已取件", "确认收货"].contains {
+                    return !ShipmentImport.finishedOrder(order.status) && !["退款成功", "已退款", "已关闭", "已取消"].contains {
                         order.status.contains($0)
                     } && (!order.status.contains("已签收") ||
                         (self.platform == "jd" && (!(order.code ?? "").isEmpty || Parcel.isStationArrival(order.summary ?? ""))))
