@@ -874,14 +874,10 @@ struct MultiAccountPage: View {
     private func accountCard(_ account: ParcelAccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                if brandID == "vmall" {
-                    VmallAccountMark(size: 45)
-                } else {
-                    Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
-                        .resizable().scaledToFill()
-                        .frame(width: 45, height: 45)
-                        .clipShape(RoundedRectangle(cornerRadius: 13))
-                }
+                Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
+                    .resizable().scaledToFill()
+                    .frame(width: 45, height: 45)
+                    .clipShape(RoundedRectangle(cornerRadius: 13))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(account.nickname).font(.headline)
                     Text(validAccounts.contains(account.id) ?

@@ -209,9 +209,7 @@ struct PlatformBrandMark: View {
     let id: String
     var body: some View {
         Group {
-            if id == "vmall" {
-                VmallAccountMark(size: 42)
-            } else if id == "kuaidi100" {
+            if id == "kuaidi100" {
                 Kuaidi100BrandMark(size: 42)
             } else if id == "publictracking" {
                 Image(systemName: "network")
@@ -1281,15 +1279,5 @@ struct PlatformWebLogin: UIViewRepresentable {
           return '';
         })()
         """#
-    }
-}
-
-struct VmallAccountMark: View {
-    let size: CGFloat
-    var body: some View {
-        Text("华").font(.system(size: size * 0.53, weight: .bold))
-            .foregroundStyle(.white).frame(width: size, height: size)
-            .background(Color.red, in: RoundedRectangle(cornerRadius: size * 0.28))
-            .accessibilityHidden(true)
     }
 }

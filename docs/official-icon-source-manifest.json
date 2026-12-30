@@ -214,5 +214,17 @@
     "artwork_url": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/b1/58/1b/b1581b7c-3017-9be8-2503-f2ba97b963b2/AppIcon-0-0-1x_U007emarketing-0-5-0-85-220.png/512x512bb.jpg",
     "width": 512,
     "height": 512
+  },
+  {
+    "asset": "brand_vmall",
+    "kind": "publisher_submitted_app_icon",
+    "title": "华为商城",
+    "publisher": "Huawei Device Co,. LTD",
+    "seller": "Huawei Device Co,. LTD",
+    "track_id": 1455432631,
+    "app_store_url": "https://apps.apple.com/cn/app/%E5%8D%8E%E4%B8%BA%E5%95%86%E5%9F%8E/id1455432631?uo=4",
+    "artwork_url": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/19/a1/b9/19a1b91d-a219-815f-293a-c8e2dad03f02/AppIcon-0-0-1x_U007emarketing-0-8-0-85-220.png/512x512bb.jpg",
+    "width": 512,
+    "height": 512
   }
 ]

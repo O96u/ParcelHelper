@@ -45,7 +45,6 @@ struct CourierBrandView: View {
         case "pdd": return ("拼", Color(red: 0.90, green: 0.10, blue: 0.13))
         case "cainiao": return ("菜", Color(red: 0.17, green: 0.48, blue: 0.95))
         case "fengchao": return ("丰", Color(red: 0.93, green: 0.58, blue: 0.06))
-        case "vmall": return ("华", .red)
         case "mi", "mistore": return ("米", Color(red: 1.0, green: 0.42, blue: 0.06))
         case "kdniao": return ("快", .blue)
         default: return nil
@@ -88,8 +87,8 @@ struct CourierBrandView: View {
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
 
-            if source == "douyin" {
-                Image("brand_douyin")
+            if source == "douyin" || source == "vmall" {
+                Image(source == "vmall" ? "brand_vmall" : "brand_douyin")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
