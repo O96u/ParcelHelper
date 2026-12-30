@@ -1496,6 +1496,10 @@ struct SettingsHome: View {
                     nativeRow("刷新频率", "arrow.triangle.2.circlepath", .red) { RefreshSettingsPage() }
                 }
                 settingsGroup {
+                    if FeedbackConfig.enabled {
+                        nativeRow("问题反馈", "bubble.left.and.bubble.right.fill", .orange) { FeedbackPage() }
+                        Divider().padding(.leading, 58)
+                    }
                     nativeRow("常见问题", "questionmark.circle.fill", .blue) { FAQSettingsPage() }
                     Divider().padding(.leading, 58)
                     nativeRow("运行日志", "list.bullet.rectangle.portrait.fill", .blue) { ParcelRunLogPage() }

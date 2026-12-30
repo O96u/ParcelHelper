@@ -1,0 +1,17 @@
+name = "parcelhelper-feedback"
+main = "worker.mjs"
+compatibility_date = "2025-04-01"
+
+[vars]
+ENABLED = "false"
+
+[[r2_buckets]]
+binding = "FEEDBACK"
+bucket_name = "parcelhelper-feedback"
+
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "13201"
+[ratelimits.simple]
+limit = 3
+period = 60
