@@ -172,6 +172,14 @@ enum TrackMerge {
     }
 }
 
+// A station order is a lookup hint for one authorized account only.
+// It is not proof that the account placed the shopping order.
+struct PddStationReference: Codable, Hashable, Sendable {
+    var orderSN: String
+    var sourceType: String
+    var hasPickupCode: Bool = true
+}
+
 struct Parcel: Codable, Identifiable, Hashable {
     var uuid: String = UUID().uuidString
     var code: String = ""
@@ -197,6 +205,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var source: String? = nil
     // A shipment may be visible to more than one authorized platform account.
     // Optional for compatibility with snapshots saved by older versions.
+    var pddStations: [String: PddStationReference]? = nil
     var linkedAccounts: [String]? = nil
     var receiverCity: String? = nil
     var receiverAddress: String? = nil
@@ -208,19 +217,40 @@ struct Parcel: Codable, Identifiable, Hashable {
     var allOrderIDs: [String] {
         Array(Set((linkedOrderIDs ?? []) + [orderId ?? ""]).subtracting([""])).sorted()
     }
+    static func waybill(_ value: String) -> String {
+        let normalized = value.utf8.allSatisfy { $0 < 128 } ? value :
+            (value.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? value)
+        return normalized.filter { !$0.isWhitespace }.uppercased()
+    }
+
+    var hasPddOrder: Bool { allOrderIDs.contains { $0.hasPrefix("pdd:") } }
+    func pddOrder(for account: String) -> String? {
+        let prefix = account == "legacy:pdd" ? "pdd:" : "pdd:" + account + ":"
+        let matches = allOrderIDs.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
+            .filter { !$0.isEmpty && !$0.contains(":") }
+        return matches.count == 1 ? matches.first : nil
+    }
     var trackingAccountIDs: [String] {
         let accounts = linkedAccounts ?? []
-        guard source == "pdd", accounts.count > 1 else { return accounts }
-        let orders = allOrderIDs
-        let owners = accounts.filter { id in
-            orders.contains { key in
-                if id == "legacy:pdd" {
-                    return key.hasPrefix("pdd:") && !key.dropFirst(4).contains(":")
-                }
-                return key.hasPrefix("pdd:" + id + ":")
-            }
-        }
+        let owners = accounts.filter { pddOrder(for: $0) != nil }
         return owners + accounts.filter { !owners.contains($0) }
+    }
+    var pddLookups: [String: PddStationReference] {
+        var result: [String: PddStationReference] = [:]
+        for id in trackingAccountIDs {
+            if let order = pddOrder(for: id) {
+                let station = pddStations?[id]
+                result[id] = PddStationReference(orderSN: order,
+                    sourceType: station?.orderSN == order ? (station?.sourceType ?? "") : "")
+            } else if let station = pddStations?[id] { result[id] = station }
+        }
+        return result
+    }
+    mutating func addStationReference(_ reference: PddStationReference, account: String) {
+        guard !account.isEmpty else { return }
+        var refs = pddStations ?? [:]
+        refs[account] = reference
+        pddStations = refs
     }
     var pickedByUser: Bool = false
     var eta: String? = nil
@@ -287,7 +317,13 @@ struct Parcel: Codable, Identifiable, Hashable {
 
     var currentTrackingStatus: TrackingStatus? {
         let node = TrackMerge.latest(trackNodes)
-        return Self.trackingStatus(trackingText(for: node), reported: node?.status, summary: trackSummaryStatus)
+        let text = trackingText(for: node)
+        let status = Self.trackingStatus(text, reported: node?.status, summary: trackSummaryStatus)
+        // A courier's generic signature can refer to the station, not the recipient.
+        if status == .signed, pddStations?.values.contains(where: { $0.hasPickupCode }) == true, !displayCode.isEmpty,
+           !Self.confirmsStationSignature(text), !Self.confirmsFinalDelivery(text),
+           !Self.confirmsRecipientPickup(text) { return .pending }
+        return status
     }
     var isDone: Bool { lifecycle == .picked }
     /// Some JD doorstep deliveries say "您的订单已送达" without "已签收".

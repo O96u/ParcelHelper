@@ -36,7 +36,7 @@ import WidgetKit
     private static func keys(mail: String, order: String, source: String,
                              code: String = "", station: String = "") -> [String] {
         var result: [String] = []
-        let validMail = normalized(mail)
+        let validMail = Parcel.waybill(mail)
         if validMail.range(of: #"^[A-Z0-9-]{8,40}$"#, options: .regularExpression) != nil {
             result.append("mail:" + validMail)
         }
@@ -77,15 +77,49 @@ import WidgetKit
     /// Merge only exact carrier tracking numbers (or identical legacy order
     /// IDs without tracking numbers). Product titles are NOT unique identities.
     private static func collapseExactDuplicates(_ items: [Parcel]) -> [Parcel] {
+        // A code-only row may predate the shopping order. Reconcile it only
+        // after the same account, station order and code identify ONE waybill.
+        struct StationKey: Hashable {
+            let account: String
+            let order: String
+            let code: String
+        }
+        func stationKeys(_ parcel: Parcel) -> [StationKey] {
+            guard let refs = parcel.pddStations, !parcel.code.isEmpty else { return [] }
+            return refs.compactMap { id, ref in
+                guard !ref.orderSN.isEmpty else { return nil }
+                return StationKey(account: id, order: ref.orderSN, code: normalized(parcel.code))
+            }
+        }
+        var resolved: [StationKey: Set<String>] = [:]
+        if items.contains(where: { ($0.mailNo ?? "").isEmpty && $0.pddStations != nil }) {
+            for item in items where item.pddStations != nil && !(item.mailNo ?? "").isEmpty {
+                for key in stationKeys(item) { resolved[key, default: []].insert(Parcel.waybill(item.mailNo ?? "")) }
+            }
+        }
         var merged: [Parcel] = []
         var indices: [String: Int] = [:]
-        for parcel in items {
+        for var parcel in items {
+            if (parcel.mailNo ?? "").isEmpty, !resolved.isEmpty, parcel.isPending {
+                let matches = Set(stationKeys(parcel).flatMap { resolved[$0] ?? [] })
+                if matches.count == 1 { parcel.mailNo = matches.first }
+            }
             let source = parcel.source ?? parcel.srcApp?.id ?? ""
             let key = Self.key(mail: parcel.mailNo ?? "", order: parcel.orderId ?? "",
                                source: source)
             guard let key else { merged.append(parcel); continue }
             if let i = indices[key] {
                 var existing = merged[i]
+                let preferOrder = (parcel.hasPddOrder && !existing.hasPddOrder) ||
+                    (existing.source == "pdd" && !existing.hasPddOrder && !parcel.allOrderIDs.isEmpty)
+                if preferOrder {
+                    existing.source = parcel.source ?? existing.source
+                    existing.srcApp = parcel.srcApp ?? existing.srcApp
+                    if let title = parcel.itemTitle, !title.isEmpty, title != "拼多多订单" { existing.itemTitle = title }
+                }
+                for (id, ref) in parcel.pddStations ?? [:] where existing.pddStations?[id] == nil {
+                    existing.addStationReference(ref, account: id)
+                }
                 if existing.userTitle == nil { existing.userTitle = parcel.userTitle }
                 if existing.itemTitle == nil || existing.itemTitle == "拼多多订单" {
                     if let title = parcel.itemTitle, !title.isEmpty { existing.itemTitle = title }
@@ -99,7 +133,9 @@ import WidgetKit
                 let orders = Array(Set(existing.allOrderIDs + parcel.allOrderIDs)).sorted()
                 existing.linkedOrderIDs = orders.isEmpty ? nil : orders
                 if parcel.retainedLocally == true { existing.retainedLocally = true }
-                if existing.code.isEmpty { existing.code = parcel.code }
+                if existing.displayCode.isEmpty && !parcel.displayCode.isEmpty {
+                    existing.code = parcel.code
+                }
                 if existing.courierStationName.isEmpty { existing.courierStationName = parcel.courierStationName }
                 if existing.courierStationUuid.isEmpty { existing.courierStationUuid = parcel.courierStationUuid }
                 if existing.address.isEmpty { existing.address = parcel.address }
@@ -107,7 +143,7 @@ import WidgetKit
                     if !existing.codes.contains(code) { existing.codes.append(code) }
                 }
                 TrackMerge.apply(to: &existing, nodes: parcel.trackNodes,
-                                 summary: parcel.trackLatest ?? "", summaryStatus: parcel.trackSummaryStatus)
+                                 summary: parcel.trackLatest ?? "", summaryStatus: parcel.trackSummaryStatus, preferIncomingOnTie: preferOrder)
                 existing.trackUpdatedAt = max(existing.trackUpdatedAt ?? 0, parcel.trackUpdatedAt ?? 0)
                 if parcel.pickedByUser || parcel.isDone && !existing.isDone {
                     existing.status = 2
@@ -288,13 +324,14 @@ import WidgetKit
         let body = incoming.smsContent.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = Self.normalized(incoming.displayCode)
         let location = Self.normalized(incoming.courierStationName)
-        let mail = Self.normalized(incoming.mailNo ?? "")
+        let mail = Parcel.waybill(incoming.mailNo ?? "")
         let cutoff = Date().timeIntervalSince1970 * 1000 - 14 * 24 * 3600 * 1000
         let index = snapshot.parcels.firstIndex { old in
+            let oldMail = Parcel.waybill(old.mailNo ?? "")
+            if !mail.isEmpty && !oldMail.isEmpty { return oldMail == mail }
             if !body.isEmpty && old.smsContent.trimmingCharacters(in: .whitespacesAndNewlines) == body {
                 return true
             }
-            if !mail.isEmpty && Self.normalized(old.mailNo ?? "") == mail { return true }
             return old.type == "delivery" && !old.isDone &&
                 !code.isEmpty && !location.isEmpty &&
                 Self.normalized(old.displayCode) == code &&
@@ -328,7 +365,7 @@ import WidgetKit
             return false
         }
         if let index = snapshot.parcels.firstIndex(where: {
-            ($0.mailNo ?? "").caseInsensitiveCompare(mail) == .orderedSame
+            Parcel.waybill($0.mailNo ?? "") == Parcel.waybill(mail)
         }) {
             var existing = snapshot.parcels[index]
             if existing.userTitle == nil || existing.userTitle?.isEmpty == true {
@@ -389,6 +426,8 @@ import WidgetKit
                 removed += 1
             } else {
                 parcel.linkedAccounts = others
+                parcel.pddStations?.removeValue(forKey: accountID)
+                if parcel.pddStations?.isEmpty == true { parcel.pddStations = nil }
                 let remainingOrders = parcel.allOrderIDs.filter { order in
                     !sources.contains { source in
                         let prefix = legacy ? source + ":" : source + ":" + accountID + ":"
@@ -430,11 +469,11 @@ import WidgetKit
     }
 
     func importWaybills(_ values: [String]) -> Int {
-        let existing = Set(snapshot.parcels.compactMap { $0.mailNo }.map(Self.normalized))
+        let existing = Set(snapshot.parcels.compactMap { $0.mailNo }.map(Parcel.waybill))
         var seen = existing
         var count = 0
         for raw in values {
-            let mail = Self.normalized(raw)
+            let mail = Parcel.waybill(raw)
             guard mail.range(of: #"^[A-Z0-9-]{8,40}$"#, options: .regularExpression) != nil,
                   mail.contains(where: \.isNumber), seen.insert(mail).inserted else { continue }
             var parcel = Parcel()

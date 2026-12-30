@@ -1018,7 +1018,7 @@ struct ParcelDetail: View {
             do {
                 let latest=try await NativeTracking.lookup(mail,source:p.source ?? p.srcApp?.id,
                     shipperCode:p.shipperCode ?? "",phone:NativeTracking.phone(for: mail),
-                    accountIDs: p.trackingAccountIDs,
+                    accountIDs: p.trackingAccountIDs, pddLookups: p.pddLookups,
                     newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) })
                 guard !Task.isCancelled, var current=store.snapshot.parcels.first(where:{
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])

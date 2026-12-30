@@ -238,7 +238,8 @@ struct NativeTrackLookup {
         return ""
     }
     static func lookup(_ mailRaw:String, source:String?=nil, shipperCode:String="",
-                       phone:String="", accountIDs: [String] = [], backgroundOnly: Bool = false,
+                       phone:String="", accountIDs: [String] = [],
+                       pddLookups: [String: PddStationReference] = [:], backgroundOnly: Bool = false,
                        newerThan: Date? = nil) async throws -> NativeTrackLookup {
         let mail=mailRaw.trimmingCharacters(in:.whitespacesAndNewlines)
             .replacingOccurrences(of:" ",with:"")
@@ -273,7 +274,7 @@ struct NativeTrackLookup {
         // Query the parcel's own authorized platform before external APIs.
         // This retains the original account context for friends' parcels.
         if !backgroundOnly, let native = await NativeParcelSync.lookupShipment(
-            mail, source: source, accountIDs: accountIDs) {
+            mail, source: source, accountIDs: accountIDs, pddLookups: pddLookups, newerThan: newerThan) {
             try Task.checkCancellation()
             if usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil) {
                 ParcelRunLog.record("物流查询", "来源平台返回 \(native.nodes.count) 条真实物流节点")

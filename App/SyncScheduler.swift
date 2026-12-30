@@ -156,7 +156,7 @@ import UIKit
             do {
                 let found = try await NativeTracking.lookup(mail, source: parcel.source,
                     shipperCode: parcel.shipperCode ?? "", phone: NativeTracking.phone(for: mail),
-                    accountIDs: parcel.trackingAccountIDs,
+                    accountIDs: parcel.trackingAccountIDs, pddLookups: parcel.pddLookups,
                     newerThan: TrackMerge.latest(parcel.trackNodes).flatMap { TrackMerge.date($0.time) })
                 guard !Task.isCancelled, var current = store.snapshot.parcels.first(where: {
                     $0.uuid == parcel.uuid && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (parcel.linkedAccounts ?? [])
