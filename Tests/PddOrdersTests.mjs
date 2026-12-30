@@ -60,6 +60,9 @@ const nested = await read(detail,{rawData:{store:{}},__INITIAL_STATE__:{page:{
 }}});
 assert.equal(nested.mailNo,'ST123456789');
 assert.equal(nested.tracks[0].time,'1798500000');
+const doorstep = await read(detail,{rawData:{store:{shipping:{trackingNumber:'SF123456789',
+  traces:[],traceList:[{timestamp:1799999000,displayTime:'今天 16:36',content:'已由【门口】签收'}]}}}});
+assert.deepEqual(doorstep.tracks,[{time:'1799999000',text:'已由【门口】签收'}]);
 const page = Array.from({length:20},(_,i)=>({order_sn:'261229-'+(200000+i),offset:'cursor'+i}));
 let calls=0;
 const paged=await read(list,{__NEXT_DATA__:{props:{pageProps:{initialState:{orders:page}}}}},'','/orders.html',[],(url,opts)=>{

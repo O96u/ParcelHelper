@@ -560,9 +560,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
           function string(x){return x==null?'':String(x)}
           var mail=string(sh.trackingNumber||sh.tracking_number||sh.mailNo||sh.mail_no||'');
           if(!mail){var m=body.match(/(?:运单号|快递单号|物流单号)[:：\s]*([A-Za-z0-9-]{8,})/);if(m)mail=m[1]}
-          var rows=(Array.isArray(sh.traces)?sh.traces:[]).map(function(t){
-            return {time:string(t.displayTime||t.time||t.timestamp),
-                    text:string(t.info||t.desc)};
+          var route=[sh.traces,sh.traceList,sh.trace_list].find(x=>Array.isArray(x)&&x.length)||[];
+          var rows=route.filter(Boolean).map(function(t){
+            var stamp=string(t.timestamp);
+            return {time:/^\d{10}(?:\d{3})?$/.test(stamp)?stamp:string(t.time||t.displayTime||t.display_time||stamp),
+                    text:string(t.info||t.desc||t.content||t.description)};
           }).filter(function(t){return t.text&&!/无需物流/.test(t.text)}).slice(0,60);
           var forecast=sh.timeForecast||sh.time_forecast||{};
           var latest=string(forecast.traceStatusDesc||forecast.trace_status_desc||forecast.orderDetailStatusDesc||forecast.order_detail_status_desc||(rows[0]&&rows[0].text)||'');

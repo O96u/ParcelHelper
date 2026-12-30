@@ -255,22 +255,25 @@ import WebKit
 
     private static func pddStatus(_ row: [String: Any]) -> (value: TrackingStatus?, label: String) {
         if pddReverse(row) { return (.returned, "退货物流") }
-        let fields = ["shipping_status_desc", "status_desc", "package_status_desc", "status", "shipping_status"]
+        let fields = ["shipping_status_desc", "status_desc", "package_status_desc", "shippingStatusDesc", "statusDesc", "packageStatusDesc", "status", "shipping_status"]
         for field in fields {
             let label = SyncJSON.str(row[field])
+            if Parcel.confirmsDropoff(label) { return (.signed, label) }
             if let value = TrackingStatus(logisticsLabel: label) { return (value, label) }
         }
         return (nil, "")
     }
 
     private static func pddNodes(_ shipping: [String: Any]) -> [TrackNode] {
-        SyncJSON.list(shipping["traces"] ?? shipping["trace_list"] ?? shipping["traceList"]).compactMap { o in
+        let rows = ["traces", "trace_list", "traceList"].lazy.map { SyncJSON.list(shipping[$0]) }.first(where: { !$0.isEmpty }) ?? []
+        return rows.compactMap { o in
             let state = pddStatus(o)
             let description = SyncJSON.first(o, ["info", "desc", "content", "description"])
             let text = description.isEmpty ? state.label : description
             guard !text.isEmpty else { return nil }
-            return TrackNode(time: SyncJSON.first(o, ["time", "timestamp", "display_time", "displayTime"]),
-                             text: text, status: state.value)
+            let times = ["timestamp", "time", "display_time", "displayTime"].map { SyncJSON.str(o[$0]) }
+            let time = times.first { TrackMerge.date($0) != nil } ?? times.first { !$0.isEmpty } ?? ""
+            return TrackNode(time: time, text: text, status: state.value)
         }
     }
 
@@ -287,7 +290,7 @@ import WebKit
             for layer in [json, SyncJSON.dict(json["result"]), SyncJSON.dict(json["data"])] {
                 let shipping = SyncJSON.dict(layer["shipping"] ?? layer["shipping_info"] ?? layer["shippingInfo"])
                 if !shipping.isEmpty { return shipping }
-                if layer["traces"] != nil { return layer }
+                if layer["traces"] != nil || layer["traceList"] != nil || layer["trace_list"] != nil { return layer }
             }
             return [:]
         }

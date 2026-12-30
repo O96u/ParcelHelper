@@ -951,8 +951,9 @@ struct ParcelDetail: View {
                 }
                 .task(id:parcelID) {
                     guard let p=parcel, p.mailNo != nil,
-                          p.trackNodes.isEmpty || p.trackUpdatedAt == nil else {return}
-                    refreshDetail()
+                          p.needsRouteRefresh(),
+                          RefreshPolicy.mode != .manual || p.trackUpdatedAt == nil else {return}
+                    refreshDetail(manual: false)
                 }
                 .sheet(isPresented: $edit) {
                     NavigationStack { ParcelEditor(parcel: p) }
@@ -1008,7 +1009,7 @@ struct ParcelDetail: View {
         .opacity(disabled ? 0.45 : 1)
     }
 
-    private func refreshDetail() {
+    private func refreshDetail(manual: Bool = true) {
         guard !isRefreshing, let p=parcel, let mail=p.mailNo, !mail.isEmpty else {return}
         isRefreshing=true
         detailError=nil
@@ -1019,7 +1020,7 @@ struct ParcelDetail: View {
                 let latest=try await NativeTracking.lookup(mail,source:p.source ?? p.srcApp?.id,
                     shipperCode:p.shipperCode ?? "",phone:NativeTracking.phone(for: mail),
                     accountIDs: p.trackingAccountIDs, pddLookups: p.pddLookups,
-                    newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) })
+                    newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) }, bypassCache: manual)
                 guard !Task.isCancelled, var current=store.snapshot.parcels.first(where:{
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])
                 }) else {return}
@@ -1034,7 +1035,7 @@ struct ParcelDetail: View {
                 }
                 detailProvider = latest.provider
             } catch {
-                detailError=error.localizedDescription
+                detailError = p.trackNodes.isEmpty ? error.localizedDescription : "本次刷新失败，以下为上次保存的轨迹。\n" + error.localizedDescription
             }
         }
     }

@@ -1090,7 +1090,8 @@ enum SyncJSON {
                 }
                 guard ParcelAccounts.canSync(platform, accountID: id) else { continue }
                 let date = TrackMerge.latest(result.nodes).flatMap { TrackMerge.date($0.time) }
-                if !result.nodes.isEmpty, newerThan == nil || (date ?? .distantPast) >= (newerThan ?? .distantPast) {
+                // An unchanged scan from one account must not hide newer scans from another.
+                if !result.nodes.isEmpty, newerThan == nil || (date ?? .distantPast) > (newerThan ?? .distantPast) {
                     return result
                 }
                 if best == nil || (best?.nodes.isEmpty == true && !result.nodes.isEmpty) ||

@@ -346,6 +346,13 @@ struct Parcel: Codable, Identifiable, Hashable {
             !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
+    func needsRouteRefresh(at now: Date = Date()) -> Bool {
+        guard isTransit || isPending else { return false }
+        guard let updated = trackUpdatedAt else { return true }
+        let age = now.timeIntervalSince1970 - updated / 1000
+        return age < 0 || age >= 15 * 60
+    }
+
     var currentTrackingStatus: TrackingStatus? {
         let node = TrackMerge.latest(trackNodes)
         let text = trackingText(for: node)
@@ -359,11 +366,19 @@ struct Parcel: Codable, Identifiable, Hashable {
     var isDone: Bool { lifecycle == .picked }
     /// Some JD doorstep deliveries say "您的订单已送达" without "已签收".
     /// Arrival at a pickup location is not confirmation of recipient delivery.
+    static func confirmsDropoff(_ text: String) -> Bool {
+        guard text.contains("签收"), text.contains("由") else { return false }
+        let value = text.filter { !$0.isWhitespace }
+        guard !isReturn(value),
+              !["未签收", "待签收", "签收失败", "拒收", "待取件", "请取件", "驿站", "快递柜", "代收点", "暂存", "自提点", "如需", "预计"].contains(where: value.contains) else { return false }
+        return value.range(of: #"已由[【（(]?(?:门口|家门口|家人|家属|指定地点|指定位置)[】）)]?(?:代为|代)?签收"#, options: .regularExpression) != nil
+    }
+
     static func confirmsFinalDelivery(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         // A station can deliver to the recipient; explicit signature method
         // is stronger than merely mentioning a station in the same sentence.
-        if confirmsPersonalSignature(text) { return true }
+        if confirmsPersonalSignature(text) || confirmsDropoff(text) { return true }
         let station = ["驿站", "代收点", "快递柜", "自提柜", "自提点", "分拨中心",
                        "转运中心", "集散中心", "网点", "派送中", "正在派送",
                        "待取件", "请取件", "暂存", "代签收", "未送达", "未签收"]
@@ -429,10 +444,12 @@ struct Parcel: Codable, Identifiable, Hashable {
         // A generic signature code can include station handoffs. Use the
         // event details to distinguish them when no specific code is present.
         if let status, status != .signed {
+            if status == .pending && confirmsDropoff(text) { return .signed }
             if status == .pending && confirmsStationSignature(text) { return .signed }
             return status
         }
         if isReturn(text) { return .returned }
+        if confirmsDropoff(text) { return .signed }
         if ["拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) {
             return .exception
         }

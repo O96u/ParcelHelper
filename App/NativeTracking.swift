@@ -240,7 +240,7 @@ struct NativeTrackLookup {
     static func lookup(_ mailRaw:String, source:String?=nil, shipperCode:String="",
                        phone:String="", accountIDs: [String] = [],
                        pddLookups: [String: PddStationReference] = [:], backgroundOnly: Bool = false,
-                       newerThan: Date? = nil) async throws -> NativeTrackLookup {
+                       newerThan: Date? = nil, bypassCache: Bool = false) async throws -> NativeTrackLookup {
         let mail=mailRaw.trimmingCharacters(in:.whitespacesAndNewlines)
             .replacingOccurrences(of:" ",with:"")
         guard mail.range(of:#"^[A-Za-z0-9-]{8,40}$"#,options:.regularExpression) != nil else {
@@ -308,7 +308,7 @@ struct NativeTrackLookup {
         if isKuaidi100Configured {
             do {
                 let found = try await kuaidi100Lookup(
-                    mail, shipperCode: shipperCode, phone: phone)
+                    mail, shipperCode: shipperCode, phone: phone, bypassCache: bypassCache)
                 try Task.checkCancellation()
                 if usable(found) {
                     ParcelRunLog.record("快递100", "备用查询成功：节点 \(found.nodes.count) 条")
@@ -326,7 +326,7 @@ struct NativeTrackLookup {
         try Task.checkCancellation()
         if publicFallbackEnabled {
             do {
-                let found = try await publicLookup(mail)
+                let found = try await publicLookup(mail, bypassCache: bypassCache)
                 try Task.checkCancellation()
                 if usable(found) {
                     ParcelRunLog.record("公开查询", "备用查询成功：节点 \(found.nodes.count) 条")
@@ -355,6 +355,7 @@ struct NativeTrackLookup {
         let detail = failures.isEmpty ? "" :
             "；" + failures.prefix(3).joined(separator: "；")
         if !publicFallbackEnabled && !isConfigured && !isKuaidi100Configured {
+            if newerThan != nil { throw NativeSyncError.unavailable("来源平台未返回有效数据，请检查账号授权或稍后重试。") }
             throw NativeSyncError.unavailable(
                 "当前平台暂无有效轨迹，可在「账号授权」配置物流 API 或开启免费查询。")
         }
@@ -446,9 +447,9 @@ struct NativeTrackLookup {
     // Docs: https://api.kuaidi100.com/document/5f0ffb5ebc8da837cbd8aefc.html
     private static func kuaidi100Lookup(_ mail: String,
                                         shipperCode: String,
-                                        phone: String) async throws -> NativeTrackLookup {
+                                        phone: String, bypassCache: Bool) async throws -> NativeTrackLookup {
         let now = Date()
-        if let cached = kuaidi100SuccessCache[mail],
+        if !bypassCache, let cached = kuaidi100SuccessCache[mail],
            now.timeIntervalSince(cached.0) < 1800 {
             var found = cached.1
             found.provider = "快递100（30分钟内缓存）"
@@ -554,8 +555,8 @@ struct NativeTrackLookup {
     // guaranteed, throttle it independently and accept ONLY matching
     // waybill numbers plus timestamped textual tracking events.
     // Docs: https://api.aa1.cn/doc/szx-express-tracking.html
-    private static func publicLookup(_ mail: String) async throws -> NativeTrackLookup {
-        if let cached = publicSuccessCache[mail],
+    private static func publicLookup(_ mail: String, bypassCache: Bool) async throws -> NativeTrackLookup {
+        if !bypassCache, let cached = publicSuccessCache[mail],
            Date().timeIntervalSince(cached.0) < 180 {
             var data = cached.1
             data.provider = "公开接口（短时缓存）"

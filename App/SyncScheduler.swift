@@ -135,7 +135,12 @@ import UIKit
         let candidates = store.snapshot.parcels.filter { parcel in
             let source = parcel.source ?? ""
             let key = "native.subscription.at." + parcel.uuid
-            guard !(parcel.mailNo ?? "").isEmpty,
+            let stalePdd = source == "pdd" && PddAccountProtection.webAccessAllowed &&
+                parcel.needsRouteRefresh() && parcel.trackingAccountIDs.contains { id in
+                    ParcelAccounts.canSync("pdd", accountID: id) &&
+                    UserDefaults.standard.double(forKey: "native.sync.retryAfter.pdd." + id) <= Date().timeIntervalSince1970
+                }
+            guard !(parcel.mailNo ?? "").isEmpty, stalePdd ||
                   ["clipboard", "kdniao", "kuaidi100", "public", "publictracking", "manual", ""].contains(source) ||
                   (source == "jd" && fallbackAvailable) else { return false }
             let state = ForegroundPolicy.activity(parcel)
@@ -157,7 +162,7 @@ import UIKit
                 let found = try await NativeTracking.lookup(mail, source: parcel.source,
                     shipperCode: parcel.shipperCode ?? "", phone: NativeTracking.phone(for: mail),
                     accountIDs: parcel.trackingAccountIDs, pddLookups: parcel.pddLookups,
-                    newerThan: TrackMerge.latest(parcel.trackNodes).flatMap { TrackMerge.date($0.time) })
+                    newerThan: TrackMerge.latest(parcel.trackNodes).flatMap { TrackMerge.date($0.time) }, bypassCache: force)
                 guard !Task.isCancelled, var current = store.snapshot.parcels.first(where: {
                     $0.uuid == parcel.uuid && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (parcel.linkedAccounts ?? [])
                 }) else { continue }
