@@ -65,7 +65,7 @@ private struct WebShipment: Decodable {
 }
 @MainActor final class NativeWebAutoSync: ObservableObject {
     static let shared = NativeWebAutoSync()
-    static let platforms = ["jd", "taobao", "pdd", "mistore", "douyin"]
+    static let platforms = ["jd", "taobao", "pdd", "mistore", "vmall", "douyin"]
     @Published private(set) var activePlatform: String?
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0

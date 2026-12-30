@@ -664,7 +664,7 @@ enum SyncJSON {
             if priorSource == nil || priorSource?.isEmpty == true ||
                 (shoppingOrder && (isAggregator(priorSource) || stationOnly || orderFeed)) {
                 p.source = row.source
-                let names = ["douyin": "抖音商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
+                let names = ["douyin": "抖音商城", "vmall": "华为商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
                              "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
                 p.srcApp = SourceApp(id: row.source, name: names[row.source] ?? row.source)
             }

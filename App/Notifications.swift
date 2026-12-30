@@ -160,7 +160,7 @@ enum ParcelNotifications {
         guard status == .authorized || status == .provisional ||
               status == .ephemeral else { return }
         let names = ["cainiao": "菜鸟", "taobao": "淘宝", "jd": "京东",
-                     "pdd": "拼多多", "douyin": "抖音商城", "mistore": "小米商城", "mi": "小米", "fengchao": "丰巢"]
+                     "pdd": "拼多多", "douyin": "抖音商城", "vmall": "华为商城", "mistore": "小米商城", "mi": "小米", "fengchao": "丰巢"]
         let content = UNMutableNotificationContent()
         content.title = (names[platform] ?? "包裹") + scope + "同步未完成"
         content.body = "本次未能更新物流状态，请打开包裹助手检查网络或账号授权。已有包裹不会删除。"

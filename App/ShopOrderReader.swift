@@ -21,7 +21,7 @@ struct ShopOrderReader: UIViewRepresentable {
     let accountID: String
     let completion: ([NativeSyncParcel], String?) -> Void
 
-    static func supports(_ id: String) -> Bool { id == "mistore" || id == "douyin" }
+    static func supports(_ id: String) -> Bool { id == "vmall" || id == "mistore" || id == "douyin" }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -31,7 +31,7 @@ struct ShopOrderReader: UIViewRepresentable {
         config.mediaTypesRequiringUserActionForPlayback = .all
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
-        let address = platform == "mistore" ? "https://m.mi.com/order/list" : "https://www.douyin.com/"
+        let address = platform == "vmall" ? "https://m.vmall.com/member/order" : platform == "mistore" ? "https://m.mi.com/order/list" : "https://www.douyin.com/"
         view.load(URLRequest(url: URL(string: address)!))
         return view
     }
@@ -74,7 +74,7 @@ struct ShopOrderReader: UIViewRepresentable {
         func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
             guard !finished, !reading else { return }
             let platform = reader.platform
-            let host = platform == "mistore" ? "m.mi.com" : "www.douyin.com"
+            let host = platform == "vmall" ? "m.vmall.com" : platform == "mistore" ? "m.mi.com" : "www.douyin.com"
             guard let url = view.url, url.scheme == "https", url.host == host,
                   url.port == nil || url.port == 443, !url.path.contains("login") else {
                 end([], "请重新登录商城或完成安全验证")
@@ -117,6 +117,7 @@ struct ShopOrderReader: UIViewRepresentable {
     }
 
     static let script = #"""
+    const hw = platform === 'vmall';
     const mi = platform === 'mistore';
     const rows = [], orders = new Map(), seen = new Set();
     let cursor = start, error = null;
@@ -125,8 +126,8 @@ struct ShopOrderReader: UIViewRepresentable {
     const list = x => Array.isArray(x) ? x : [];
     const valid = (s,id) => /^[A-Za-z0-9-]{8,40}$/.test(s) && /[0-9]/.test(s) && s !== id && !/^1[3-9][0-9]{9}$/.test(s);
     const stop = '请在账号页重新登录或完成商城安全验证';
-    const unavailable = mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
-    if (location.origin !== (mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
+    const unavailable = hw ? '华为商城未返回可读取的订单，请稍后重试' : mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
+    if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
       return JSON.stringify({rows, cursor, error:stop});
     if (/安全验证|滑块验证|访问过于频繁|请先登录/.test((document.body?.innerText||'').slice(0,1500)))
       return JSON.stringify({rows, cursor, error:stop});
@@ -138,10 +139,10 @@ struct ShopOrderReader: UIViewRepresentable {
         if (response.status===401 || response.status===403) throw stop;
         if (!response.ok) throw unavailable;
         // Preserve order IDs beyond JavaScript's safe integer range.
-        const data = JSON.parse((await response.text()).replace(/("(?:order_id|shop_order_id|trackingno|express_sn)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
+        const data = JSON.parse((await response.text()).replace(/("(?:order_id|shop_order_id|trackingno|express_sn|orderCode|logisticsRefId|logisticsNumbers)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
         const code = String(data.status_code ?? data.code ?? data.st ?? '0');
         if (/^(250000002|10001010A|401|403)$/.test(code) || /安全验证|未登录|请.*登录/.test(data.msg||data.status_msg||'')) throw stop;
-        if(code!=='0') throw unavailable;
+        if(!hw&&code!=='0') throw unavailable;
         return data;
       } finally {clearTimeout(timer)}
     }
@@ -159,6 +160,91 @@ struct ShopOrderReader: UIViewRepresentable {
     }
     function step(time, content) {
       return {time:text(time).slice(0,40),text:text(content).replace(/<[^>]+>/g,'').slice(0,500)};
+    }
+    function csrfCookie(){
+      return (document.cookie||'').match(/(?:^|;\s*)CSRF-TOKEN=([^;]+)/)?.[1]||'';
+    }
+    let csrf=hw?csrfCookie():'';
+    async function vmall(path,params){
+      const endpoint='https://openapi.vmall.com/';
+      for(let attempt=0;attempt<2;attempt++){
+        if(!csrf||attempt){
+          const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),8000);
+          try{
+            const res=await fetch(endpoint+'csrftoken.js',{credentials:'include',redirect:'error',signal:ctl.signal});
+            if(!res.ok)throw stop;
+            const token=(await res.text()).match(/csrftoken\s*=\s*["']([a-zA-Z0-9_-]+)["']/i)?.[1];
+            if(!token)throw stop;
+            document.cookie='CSRF-TOKEN='+token+'; Domain=.vmall.com; Path=/; Secure; SameSite=Lax';
+            csrf=token;
+          }finally{clearTimeout(timer)}
+        }
+        const data=await request(endpoint+path,{method:'POST',
+          headers:{'Content-Type':'application/json;charset=UTF-8','X-Requested-With':'XMLHttpRequest',CsrfToken:csrf},
+          body:JSON.stringify({portal:2,country:'CN',lang:'zh_CN',...params})});
+        const result=String(data.resultCode??data.code??'0');
+        if(result==='200917'&&!attempt)continue;
+        if(result==='200916'||result==='200917')throw stop;
+        if(!/^(0+|200)$/.test(result))throw unavailable;
+        return data.data??data;
+      }
+    }
+    async function hwOrders(){
+      const states={'4':'正在出库','5':'等待发货','501':'部分出库','6':'待收货','601':'部分发货','7':'已完成'};
+      const visited=new Set();
+      for(let pageNo=1;pageNo<=3;pageNo++){
+        const data=await vmall('mcp/order/queryOrderListNoneCar',{pageNo,pageSize:10,live:1,queryHis:false,
+          optionalDataForEopRtn:['shopBaseInfo'],optionalDataList:['skuCodeTopicDTO'],sortType:'DESC',fromRN:true});
+        if(!Array.isArray(data.orderList))throw unavailable;
+        const before=visited.size;
+        for(const item of data.orderList){
+          const id=text(item?.orderCode);
+          if(!/^[a-zA-Z0-9-]{6,40}$/.test(id))continue;
+          visited.add(id);
+          if(String(item.ordBaseExt?.cancelFlag)==='1'||/^[26]$/.test(text(item.deliveryMode)))continue;
+          const status=states[text(item.status)||text(item.orderStatus)];
+          if(!status||status==='等待发货'||status==='正在出库')continue;
+          const goods=list(item.ordItemList??item.orderItemList);
+          orders.set(id,{id,status,title:goods[0]?.skuName});
+        }
+        if(data.orderList.length&&!visited.size)throw unavailable;
+        if(visited.size===before||data.orderList.length<10)break;
+      }
+    }
+    async function hwDetails(o){
+      const data=await vmall('mcp/v2/order/queryOrderDetail',{orderCode:o.id,live:0,
+        optionalDataList:['orderDetail','orderDelivery','orderShipmentList','orderLogisticsList','orderLogList','orderServiceLog'],
+        optionalDataForEopRtn:['orderShipmentPackages','fromRN','shippingTimeMsg','storeFlashSendLogistics']});
+      if(!data.orderDetail&&!data.orderDetails)throw unavailable;
+      if(data.orderDetail?.orderCode!=null&&text(data.orderDetail.orderCode)!==o.id)throw unavailable;
+      if(String(data.orderDetail?.ordBaseExt?.cancelFlag)==='1')return;
+      const parcels=new Map(), loose=[];
+      let budget=10000, ambiguous=false;
+      function parse(node,pack,depth){
+        if(!node||typeof node!=='object'||depth>14||--budget<0)return;
+        if(Array.isArray(node)){for(const child of node)parse(child,pack,depth+1);return}
+        if(node.orderCode!=null&&text(node.orderCode)!==o.id)return;
+        if(String(node.ordBaseExt?.cancelFlag)==='1')return;
+        const info=node.orderLogisticsInfo||node;
+        const mail=(text(info.logisticsRefId)||text(info.logisticsNumbers)).toUpperCase();
+        if(mail){
+          if(!valid(mail,o.id)||(text(info.logisticsType)&&text(info.logisticsType)!=='0')){ambiguous=true;return}
+          if(!parcels.has(mail))parcels.set(mail,{company:info.logisticsName||info.expressName,events:[]});
+          pack=parcels.get(mail);
+        }
+        const msg=text(node.logDescription)||text(node.disposeInfo);
+        if(msg&&text(node.logType)!=='1'){
+          const event=step(node.disposeTimeInfo||node.disposeDate,msg);
+          (pack?pack.events:loose).push(event);
+        }
+        for(const child of Object.values(node))parse(child,pack,depth+1);
+      }
+      parse(data,null,0);
+      if(budget<0)throw unavailable;
+      for(const [mail,pack] of parcels){
+        const events=!ambiguous&&parcels.size===1&&!pack.events.length?loose:pack.events;
+        emit(o,mail,pack.company,events);
+      }
     }
     async function miOrders() {
       for(let page=1; page<=3; page++){
@@ -216,6 +302,7 @@ struct ShopOrderReader: UIViewRepresentable {
       if(!orders.size)throw unavailable;
     }
     async function details(o){
+      if(hw)return hwDetails(o);
       if(mi){
         const detail=(await miRequest('order_view',{order_id:o.id})).data;
         if(!detail||detail.order_id&&text(detail.order_id)!==o.id)throw unavailable;
@@ -244,7 +331,7 @@ struct ShopOrderReader: UIViewRepresentable {
       }
     }
     try {
-      try{await (mi?miOrders():douyinOrders())}
+      try{await (hw?hwOrders():mi?miOrders():douyinOrders())}
       catch(e){if(e===stop||!orders.size)throw e;error='后续订单页未能读取'}
       const active=[...orders.values()].filter(o=>!o.closed&&o.status&&!/取消|关闭|已退款|退款成功|待付|未支付|待发货|等待发货|自提/.test(o.status));
       const done=o=>/已签收|已收货|交易成功|已完成/.test(o.status);
@@ -257,7 +344,7 @@ struct ShopOrderReader: UIViewRepresentable {
         cursor=(start+i+1)%n;
       }
       if(n&&!rows.length)error='已发现订单，但未读取到有效运单号';
-      if(!mi&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
+      if(!mi&&!hw&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
     }catch(e){error=e===stop?stop:unavailable}
     return output();
     """#

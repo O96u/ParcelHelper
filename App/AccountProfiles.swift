@@ -14,7 +14,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
 
 @MainActor enum ParcelAccounts {
     private static let storageKey = "native.account.profiles.v1"
-    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "douyin"]
+    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "vmall", "douyin"]
     private static var generations: [String: Int] = [:]
     private static var unlinking = Set<String>()
     static func syncGeneration(_ accountID: String) -> Int { generations[accountID, default: 0] }
@@ -146,6 +146,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         switch kind {
         case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
         case "jd": domain = "jd.com"; names = ["pt_key"]
+        case "vmall": domain = "vmall.com"; names = ["euid"]
         case "mistore": domain = "mi.com"; names = ["serviceToken"]
         case "douyin": domain = "douyin.com"; names = ["sessionid"]
         case "pdd": domain = "yangkeduo.com"; names = ["PDDAccessToken"]
@@ -641,7 +642,7 @@ struct MultiAccountPage: View {
     private var brandID: String { platformID == "cainiao" ? "cainiao" : kind }
     private var title: String {
         ["taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
-         "pdd": "拼多多", "fengchao": "丰巢", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
+         "pdd": "拼多多", "fengchao": "丰巢", "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
     }
     private var records: [ParcelAccountProfile] { ParcelAccounts.accounts(for: kind) }
     private var currentID: String { ParcelAccounts.activeID(for: kind) }
@@ -881,10 +882,14 @@ struct MultiAccountPage: View {
     private func accountCard(_ account: ParcelAccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
-                    .resizable().scaledToFill()
-                    .frame(width: 45, height: 45)
-                    .clipShape(RoundedRectangle(cornerRadius: 13))
+                if brandID == "vmall" {
+                    VmallAccountMark(size: 45)
+                } else {
+                    Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
+                        .resizable().scaledToFill()
+                        .frame(width: 45, height: 45)
+                        .clipShape(RoundedRectangle(cornerRadius: 13))
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(account.nickname).font(.headline)
                     Text(validAccounts.contains(account.id) ?

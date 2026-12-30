@@ -103,6 +103,7 @@ enum PlatformCatalog {
         .init(id: "pdd", title: "拼多多", login: URL(string: "https://mobile.yangkeduo.com/login.html"), validCookie: "PDDAccessToken", domain: "yangkeduo.com", note: "网页登录", home: URL(string: "https://mobile.yangkeduo.com/") ),
         .init(id: "fengchao", title: "丰巢", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.fcbox.com/") ),
         .init(id: "mi", title: "小米快递聚合", login: nil, validCookie: nil, domain: nil, note: "平台入口", home: URL(string: "https://www.mi.com/") ),
+        .init(id: "vmall", title: "华为商城", login: URL(string: "https://m.vmall.com/member/order"), validCookie: "euid", domain: "vmall.com", note: "购物订单", home: URL(string: "https://m.vmall.com/") ),
         .init(id: "mistore", title: "小米商城", login: URL(string: "https://m.mi.com/order/list"), validCookie: "serviceToken", domain: "mi.com", note: "购物订单", home: URL(string: "https://m.mi.com/") ),
         .init(id: "douyin", title: "抖音商城", login: URL(string: "https://www.douyin.com/login_page?service=https%3A%2F%2Fwww.douyin.com%2F"), validCookie: "sessionid", domain: "douyin.com", note: "购物订单", home: URL(string: "https://www.douyin.com/") ),
         .init(id: "kdniao", title: "快递鸟", login: nil, validCookie: nil, domain: nil, note: "查询服务", home: URL(string: "https://www.kdniao.com/") ),
@@ -200,7 +201,9 @@ struct PlatformBrandMark: View {
     let id: String
     var body: some View {
         Group {
-            if id == "kuaidi100" {
+            if id == "vmall" {
+                VmallAccountMark(size: 42)
+            } else if id == "kuaidi100" {
                 Kuaidi100BrandMark(size: 42)
             } else if id == "publictracking" {
                 Image(systemName: "network")
@@ -490,7 +493,7 @@ struct PlatformAccountsPage: View {
         case "fengchao", "pdd", "taobao", "jd", "cainiao":
             MultiAccountPage(platformID: platform.id)
         case "mi": XiaomiAccountPage()
-        case "douyin", "mistore": MultiAccountPage(platformID: platform.id)
+        case "douyin", "vmall", "mistore": MultiAccountPage(platformID: platform.id)
         case "kdniao": CourierSettings()
         case "kuaidi100": Kuaidi100Settings()
         default: PlatformAccountDetail(platform: platform)
@@ -525,7 +528,7 @@ struct PlatformAccountsPage: View {
             return NativeTracking.isKuaidi100Configured ? "API 已配置" : "未配置"
         }
         guard authorized else { return "未授权" }
-        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
+        if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
             return "已授权 \(accountCounts[platform.id] ?? 1) 个账号"
         }
         let date = UserDefaults.standard.double(forKey: "native.sync.success." + platform.id)
@@ -540,7 +543,7 @@ struct PlatformAccountsPage: View {
         var values: Set<String> = []
         var counts: [String: Int] = [:]
         for platform in PlatformCatalog.rows {
-            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "mistore"].contains(platform.id) {
+            if ["taobao", "cainiao", "jd", "pdd", "fengchao", "douyin", "vmall", "mistore"].contains(platform.id) {
                 let found = await ParcelAccounts.authorizedAccounts(for: platform.id)
                 counts[platform.id] = found.count
                 if !found.isEmpty { values.insert(platform.id) }
@@ -1293,5 +1296,15 @@ struct PlatformWebLogin: UIViewRepresentable {
           return '';
         })()
         """#
+    }
+}
+
+struct VmallAccountMark: View {
+    let size: CGFloat
+    var body: some View {
+        Text("华").font(.system(size: size * 0.53, weight: .bold))
+            .foregroundStyle(.white).frame(width: size, height: size)
+            .background(Color.red, in: RoundedRectangle(cornerRadius: size * 0.28))
+            .accessibilityHidden(true)
     }
 }
