@@ -23,6 +23,21 @@ struct ParcelModelTests {
     }
 
     static func main() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = now.addingTimeInterval(-90 * 86400)
+        precondition(ShipmentImport.stale(events: [nil, old], now: now))
+        precondition(!ShipmentImport.stale(events: [old, now], now: now))
+        precondition(!ShipmentImport.stale(events: [nil], now: now))
+        precondition(!ShipmentImport.stale(events: [now.addingTimeInterval(-30 * 86400)], now: now))
+        for label in ["待确认收货", "等待买家确认收货", "确认收货", "运输中"] {
+            precondition(!ShipmentImport.finishedOrder(label))
+        }
+        precondition(ShipmentImport.finishedOrder("买家已确认收货"))
+        precondition(ShipmentImport.cainiaoState(raw: "TRANSIT", label: "运输中", station: false, signed: nil) == nil)
+        precondition(ShipmentImport.cainiaoState(raw: "TRANSIT", label: "运输中", station: false, signed: old) == .signed)
+        precondition(ShipmentImport.cainiaoState(raw: "AGENT_SIGN", label: "代签收", station: false, signed: old) == .signed)
+        precondition(ShipmentImport.cainiaoState(raw: "AGENT_SIGN", label: "待取件", station: true, signed: now) == .pending)
+        precondition(TrackMerge.date("2025-01-03") != nil)
         testPickupKeywords()
         var delegated = Parcel()
         delegated.source = "pdd"

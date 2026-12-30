@@ -39,6 +39,7 @@ struct NativeSyncParcel: Sendable {
     var summaryStatus: TrackingStatus? = nil
     var tracks: [TrackNode] = []
     var arrived: Bool = false
+    var providerEvent: Date? = nil
     var arrivalTime: Double? = nil
     var eta: String = ""
 }
@@ -536,7 +537,7 @@ enum SyncJSON {
                                                        reported: newestNode?.status, summary: row.summaryStatus)
             let trackKind = arrivalKind(newestTrack)
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
-            let wasArrived = row.arrived || !code.isEmpty || kind == "arrived" || trackingStatus == .pending
+            let wasArrived = row.arrived || (!code.isEmpty && codeKey(code) != codeKey(mail)) || kind == "arrived" || trackingStatus == .pending
             let closure = ["已取消", "退款成功", "已关闭", "退货成功"].first {
                 row.latest.contains($0) || row.orderStatus.contains($0)
             }
@@ -568,10 +569,15 @@ enum SyncJSON {
             }
             // Do not create records from completed historical orders.
             // Existing records still receive completed/signed tracking updates.
-            let finishedOrder = ["交易成功", "已完成", "确认收货", "已收货",
-                                 "已取件", "Accomplish", "Completed"].contains {
-                row.orderStatus.localizedCaseInsensitiveContains($0)
-            } || (row.orderStatus.contains("已签收") && !wasArrived)
+            let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
+                || (row.orderStatus.contains("已签收") && !wasArrived)
+            if previous == nil && ShipmentImport.stale(events: [
+                newestNode.flatMap { TrackMerge.date($0.time) }, row.providerEvent,
+                row.arrivalTime.map { Date(timeIntervalSince1970: $0 / 1000) }
+            ]) {
+                historicalSkipped += 1
+                continue
+            }
             let finishedDelivery = trackingStatus == .picked || trackingStatus == .signed || trackingStatus == .delivered
             if previous == nil && (kind == "picked" || finishedOrder || finishedDelivery ||
                                   Parcel.confirmsPersonalSignature(currentStatus) ||
@@ -581,7 +587,10 @@ enum SyncJSON {
             }
             // An old order with no actual route detail should not become a
             // new fake in-transit shipment.
-            if previous == nil && !wasArrived && row.latest.isEmpty && row.tracks.isEmpty { continue }
+            if previous == nil && !wasArrived && row.latest.isEmpty && row.tracks.isEmpty {
+                guard ["已发货", "待收货", "等待收货", "待确认收货", "等待买家确认收货", "运输中", "派送中", "配送中", "在途"]
+                    .contains(where: row.orderStatus.contains) else { continue }
+            }
             var p = previous ?? Parcel()
             let priorSource = p.source
             if let previous, (previous.linkedAccounts ?? []).isEmpty,
@@ -631,7 +640,8 @@ enum SyncJSON {
                 p.codes = Array(p.codes.prefix(3))
             }
             if shouldStoreCode && p.code.isEmpty { p.code = code }
-            TrackMerge.apply(to: &p, nodes: row.tracks, summary: row.latest, summaryStatus: row.summaryStatus,
+            TrackMerge.apply(to: &p, nodes: row.tracks,
+                             summary: row.latest.isEmpty ? row.orderStatus : row.latest, summaryStatus: row.summaryStatus,
                              preferIncomingOnTie: orderFeed && priorSource == "pdd")
             if !row.tracks.isEmpty || verifiedOrderProgress {
                 p.trackUpdatedAt = Date().timeIntervalSince1970 * 1000
@@ -678,7 +688,7 @@ enum SyncJSON {
             Task { await ParcelNotifications.notifyBatch(changes) }
         }
         if let source = rows.first?.source, ["jd", "pdd", "cainiao", "taobao"].contains(source), rows.allSatisfy({ $0.source == source }) {
-            ParcelRunLog.record(source, "物流合并结果：新增 \(inserted) 件，更新 \(updated) 件，跳过已完成历史物流 \(historicalSkipped) 件")
+            ParcelRunLog.record(source, "物流合并结果：新增 \(inserted) 件，更新 \(updated) 件，跳过历史或已完成物流 \(historicalSkipped) 件")
         }
         return changed
     }
