@@ -1026,6 +1026,11 @@ struct ParcelDetail: View {
                 }) else {return}
                 let previous = current
                 TrackMerge.apply(to: &current, nodes: latest.nodes, summary: latest.latest, summaryStatus: latest.summaryStatus)
+                if current.isPending, current.displayCode.isEmpty, !latest.pickupCode.isEmpty,
+                   latest.pickupCode != mail {
+                    current.code = latest.pickupCode
+                    if !current.codes.contains(current.code) { current.codes = Array(([current.code] + current.codes).prefix(3)) }
+                }
                 if !latest.company.isEmpty {current.trackCompany=latest.company}
                 if !latest.shipperCode.isEmpty {current.shipperCode=latest.shipperCode}
                 if !latest.isCached { current.trackUpdatedAt=Date().timeIntervalSince1970*1000 }

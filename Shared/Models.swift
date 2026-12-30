@@ -75,6 +75,13 @@ enum ShipmentImport {
         return now.timeIntervalSince(last) > 30 * 86400
     }
 
+    static func movingEvidence(_ text: String) -> Bool {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !["未发货", "未揽收", "等待揽收", "待揽收", "暂无物流", "取消", "作废"].contains(where: value.contains) else { return false }
+        return ["ACCEPT", "GOT", "TRANSPORT", "TRANSIT", "IN_TRANSIT", "DELIVERING", "DELIVERY", "DISPATCH"].contains(value)
+            || ["已揽收", "已揽件", "已收件", "运输中", "派送中", "派件中", "配送中", "已发往", "已到达", "已离开", "正在派送", "已装车", "已发车"].contains(where: value.contains)
+    }
+
     static func cainiaoState(raw: String, label: String, station: Bool,
                              signed: Date?) -> TrackingStatus? {
         if Parcel.confirmsRecipientPickup(label) || label == "已取件" { return .picked }
@@ -165,6 +172,31 @@ enum TrackMerge {
             }
         }.map(\.element)
     }
+    // Search only the latest uninterrupted pickup leg. An older station may reuse a code.
+    static func pickupInRoute(_ nodes: [TrackNode]) -> String? {
+        var station: String?
+        for node in nodes.prefix(10) {
+            let text = node.text
+            guard !ShipmentImport.cancelledWaybill(text), !ShipmentImport.reverseShipment(text),
+                  !Parcel.confirmsRecipientPickup(text), !Parcel.confirmsFinalDelivery(text),
+                  Parcel.trackingStatus(text, reported: node.status) == .pending ||
+                    (node.status == nil && text.contains("凭取件码")) else { break }
+            if let name = text.range(of: #"[^【】\[\]，。,:：\s]{1,28}(?:驿站|代收点|快递柜|自提点|自提柜|快递超市|取件点)"#, options: .regularExpression) {
+                let current = String(text[name])
+                if let station, station != current { break }
+                station = current
+            }
+            guard let marker = text.range(of: #"(?:取件码|提货码|取货码|自提码|取件密码|开箱码)(?:为|是)?[：:\s【\[（(]*"#, options: .regularExpression) else { continue }
+            let rest = String(text[marker.upperBound...])
+            guard let match = rest.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{2,15}(?![A-Za-z0-9_-])"#, options: .regularExpression) else { continue }
+            let code = String(rest[match])
+            guard code.contains(where: { $0.isNumber }), !code.hasSuffix("-"),
+                  !code.allSatisfy({ $0.isNumber }) || code.count <= 8 else { continue }
+            return code
+        }
+        return nil
+    }
+
     static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String,
                       summaryStatus: TrackingStatus? = nil, preferIncomingOnTie: Bool = false) {
         let old = ordered(parcel.trackNodes)
@@ -199,6 +231,11 @@ enum TrackMerge {
            Parcel.isStationArrival(summary),
            parcel.canUseStationSummary(latest(parcel.trackNodes)) {
             parcel.trackLatest = summary
+        }
+        if parcel.displayCode.isEmpty, parcel.isPending,
+           let code = pickupInRoute(parcel.trackNodes), code != parcel.mailNo {
+            parcel.code = code
+            if !parcel.codes.contains(code) { parcel.codes = Array(([code] + parcel.codes).prefix(3)) }
         }
     }
 }

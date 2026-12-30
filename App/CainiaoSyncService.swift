@@ -122,6 +122,7 @@ import CryptoKit
         var out: [NativeSyncParcel] = []
         let api = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList"
         var seen = Set<String>()
+        var positions: [String: Int] = [:]
         for page in 1...10 {
             try Task.checkCancellation()
             let json: [String: Any]
@@ -165,15 +166,24 @@ import CryptoKit
                 parcel.code = SyncJSON.cainiaoPickup(station: station, feature: feature)
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
                 parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
-                let firstOccurrence = seen.insert(mail.uppercased()).inserted
-                if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
+                seen.insert(mail.uppercased())
+                let nestedCancellation = ["waybillInfo", "logisticsInfo", "packageInfo"].contains { key in
+                    let info = SyncJSON.dict(pkg[key])
+                    let number = SyncJSON.first(info, ["mailNo", "mail_no", "waybillNo"])
+                    return (number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail)) && cainiaoCancelled(info)
+                }
+                if cainiaoCancelled(pkg) || cainiaoCancelled(feature) || nestedCancellation {
                     // A later page can carry a cancellation for an earlier active row.
                     parcel.latest = "已取消"
                     out.append(parcel)
                     continue
                 }
-                guard firstOccurrence else { continue }
-                if ["REJECT", "RETURN", "LOST"].contains(raw) { continue }
+                if let terminal = ["REJECT": "已拒收", "RETURN": "已退回", "LOST": "已丢失"][raw] {
+                    parcel.latest = terminal
+                    parcel.code = ""
+                    out.append(parcel)
+                    continue
+                }
                 let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "logistics_status_desc", "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                                                    "lastLogisticDetail", "last_logistic_detail"])
                 let status = label.isEmpty ? raw : label
@@ -195,14 +205,27 @@ import CryptoKit
                 } else {
                     parcel.code = ""
                 }
-                out.append(parcel)
+                if let index = positions[mail.uppercased()] {
+                    let old = out[index]
+                    if parcel.summaryStatus == .picked || parcel.summaryStatus == .signed ||
+                        (old.code.isEmpty && !parcel.code.isEmpty && old.summaryStatus != .signed &&
+                         old.summaryStatus != .picked && (old.station.isEmpty || parcel.station.isEmpty || old.station == parcel.station)) {
+                        if parcel.title.isEmpty { parcel.title = old.title }
+                        if parcel.company.isEmpty { parcel.company = old.company }
+                        if parcel.station.isEmpty { parcel.station = old.station }
+                        out[index] = parcel
+                    }
+                } else {
+                    positions[mail.uppercased()] = out.count
+                    out.append(parcel)
+                }
             }
             let total = Int(SyncJSON.str(body["totalPage"])) ?? 1
             if page >= total || entries.isEmpty { break }
         }
         let candidates = out.indices.filter { index in
             let status = out[index].latest.uppercased()
-            if status == "已取消" { return false }
+            if ["已取消", "已拒收", "已退回", "已丢失"].contains(status) { return false }
             let reported = out[index].summaryStatus
             return ((reported == nil || reported == .pending) && !["已签收", "已取件"].contains(status)) ||
                 ParcelStore.shared.snapshot.parcels.contains { $0.mailNo == out[index].mailNo && !$0.isDone && !$0.isSigned }
@@ -266,7 +289,7 @@ import CryptoKit
         if ["isCancelled", "isCanceled", "is_cancelled", "is_canceled", "waybillCancelled", "packageCanceled"]
             .contains(where: { ["true", "1"].contains(SyncJSON.str(record[$0]).lowercased()) }) { return true }
         let fields = ["waybillStatus", "waybillStatusDesc", "mailStatus", "mailStatusDesc",
-                      "logisticsStatus", "logistics_status", "packageStatus", "package_status",
+                      "orderStatus", "orderStatusDesc", "logisticsStatus", "logistics_status", "packageStatus", "package_status",
                       "status", "latestStatus", "action", "logisticsStatusDesc", "logistics_status_desc",
                       "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                       "standardDesc", "standerdDesc", "lastLogisticDetail", "last_logistic_detail"]
@@ -303,9 +326,21 @@ import CryptoKit
             let data = SyncJSON.dict(result["data"])
             let payload = SyncJSON.dict(data["data"]).isEmpty ? data : SyncJSON.dict(data["data"])
             var containers: [[String: Any]] = []
-            if let first = SyncJSON.list(payload["result"]).first { containers.append(first) }
+            let entries = SyncJSON.list(payload["result"])
+            if !entries.isEmpty {
+                let matching = entries.first { entry in
+                    let number = SyncJSON.first(entry, ["mailNo", "mail_no", "waybillNo"])
+                    return Parcel.waybill(number) == Parcel.waybill(mail) || (number.isEmpty && entries.count == 1)
+                }
+                guard let matching else { return ("", [], "", nil) }
+                containers.append(matching)
+            }
             let resultObject = SyncJSON.dict(payload["result"])
-            if !resultObject.isEmpty { containers.append(resultObject) }
+            if !resultObject.isEmpty {
+                let number = SyncJSON.first(resultObject, ["mailNo", "mail_no", "waybillNo"])
+                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil) }
+                containers.append(resultObject)
+            }
             containers.append(payload)
             containers.append(data)
             for container in Array(containers) {

@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const source=fs.readFileSync('App/ShopOrderReader.swift','utf8');
 const js=source.split('static let script = #"""')[1].split('"""#')[0];
-async function run(platform, reply, start=0, origin, body='') {
+async function run(platform, reply, start=0, origin, body='', bridge=null) {
   const window={}; window.top=window;
+  if(bridge)window.webkit={messageHandlers:{shopRead:{postMessage:bridge}}};
   const calls=[];
   const context={window,platform,start,document:{cookie:'CSRF-TOKEN=fixture',body:{innerText:body}},
     location:{origin:origin??(platform==='vmall'?'https://m.vmall.com':platform==='mistore'?'https://m.mi.com':'https://www.douyin.com')},
@@ -57,7 +58,32 @@ assert.equal(result.rows.length,0);
 assert.ok(result.error);
 result=await run('douyin',()=>({data:[{order_id:id,status:'已取消',trackingno:'BAD12345678'}]}));
 assert.equal(result.rows.length,0);
-assert.equal(result.calls.length,1);
+assert.equal(result.calls.length,3);
+assert.ok(result.calls.every(c=>c.url.includes('orderListQuery')));
+const second='1234567890123456790';
+result=await run('douyin',(url,opts)=>{
+  if(!url.includes('orderListQuery'))return {};
+  const body=JSON.parse(opts.body), tab=body.ex_params.order_list_params.tab;
+  if(tab!==3)return {data:[]};
+  if(!body.query_params)return {data:{has_more:true,query_params:{cursor:'next'},yata_session:'session',
+     rows:[{order_id:id,status:'运输中',trackingno:'SF123456789'}]}};
+  return {data:{has_more:false,rows:[{order_id:second,status:'运输中',trackingno:'SF987654321'}]}};
+});
+assert.deepEqual(result.rows.map(r=>r.mail),['SF123456789','SF987654321']);
+const pages=result.calls.filter(c=>c.url.includes('orderListQuery')).map(c=>JSON.parse(c.options.body));
+assert.deepEqual(pages.map(p=>p.ex_params.order_list_params.tab),[3,3,2,0]);
+assert.equal(pages[1].query_params.cursor,'next');
+assert.equal(pages[1].ex_params.yata_session_id,'session');
+assert.equal(pages[1].ex_params.order_list_params.is_first_enter,false);
+result=await run('douyin',url=>url.includes('tab=all')?{data:[{order_id:id,status:'待收货',trackingno:'ST123456789'}]}:{data:[]});
+assert.equal(result.rows[0].mail,'ST123456789');
+let bridgeCalls=0;
+result=await run('douyin',()=>{throw Error('network')},0,undefined,'',async msg=>{
+  bridgeCalls++;
+  return {status:200,raw:JSON.stringify({data:[{order_id:id,status:'待收货',trackingno:'ST123456789'}]})};
+});
+assert.ok(bridgeCalls>=3);
+assert.equal(result.rows[0].mail,'ST123456789');
 for (const p of ['douyin','mistore']){
   assert.equal((await run(p,mi,0,'https://example.com')).calls.length,0);
   assert.equal((await run(p,mi,0,undefined,'安全验证')).calls.length,0);

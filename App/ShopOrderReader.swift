@@ -15,7 +15,14 @@ struct ShopSyncStatus: View {
     }
 }
 
-/// The browser owns all credentials. Only normalized shipment fields leave the web view.
+private final class ShopNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
+/// Only the isolated reader can request the three read-only mall endpoints.
 struct ShopOrderReader: UIViewRepresentable {
     let platform: String
     let accountID: String
@@ -29,6 +36,9 @@ struct ShopOrderReader: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = ParcelAccounts.webStore(for: platform, accountID: accountID)
         config.mediaTypesRequiringUserActionForPlayback = .all
+        if platform == "douyin" {
+            config.userContentController.addScriptMessageHandler(context.coordinator, contentWorld: .defaultClient, name: "shopRead")
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         let address = platform == "vmall" ? "https://m.vmall.com/member/order" : platform == "mistore" ? "https://m.mi.com/order/list" : "https://www.douyin.com/"
@@ -39,6 +49,7 @@ struct ShopOrderReader: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) {}
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.finished = true
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "shopRead", contentWorld: .defaultClient)
         view.navigationDelegate = nil
         view.stopLoading()
     }
@@ -53,11 +64,61 @@ struct ShopOrderReader: UIViewRepresentable {
         let cursor: Int
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
         let reader: ShopOrderReader
         var finished = false
         private var reading = false
-        init(_ reader: ShopOrderReader) { self.reader = reader }
+        private let generation: Int
+        private var readCount = 0
+        init(_ reader: ShopOrderReader) {
+            self.reader = reader
+            self.generation = ParcelAccounts.syncGeneration(reader.accountID)
+        }
+
+        private var current: Bool {
+            !finished && ParcelAccounts.canSync(reader.platform, accountID: reader.accountID) &&
+                ParcelAccounts.syncGeneration(reader.accountID) == generation
+        }
+
+        func userContentController(_ userContentController: WKUserContentController,
+                                   didReceive message: WKScriptMessage,
+                                   replyHandler: @escaping (Any?, String?) -> Void) {
+            let origin = message.frameInfo.securityOrigin
+            guard current, reader.platform == "douyin", reading, readCount < 18,
+                  message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == "www.douyin.com",
+                  origin.port == 0 || origin.port == 443,
+                  let input = message.body as? [String: String], let address = input["url"],
+                  let url = URL(string: address), url.scheme == "https", url.port == nil,
+                  url.user == nil, url.password == nil, url.fragment == nil else {
+                replyHandler(nil, "not available"); return
+            }
+            let listing = address == "https://ec.ecombdapi.com/order/yata/orderListQuery"
+            let legacy = address.range(of: #"^https://ec\.snssdk\.com/(?:order/page\?tab=(?:delivery|all)&page=0|logistics/ajaxindex\?id=\d{16,20})&b_type_new=0&device_id=0&is_outside=1$"#, options: .regularExpression) != nil
+            guard listing || legacy else { replyHandler(nil, "invalid endpoint"); return }
+            readCount += 1
+            Task { @MainActor in
+                let cookies = await WebCookieRequest.mtopCookies(for: url, accountID: reader.accountID)
+                guard current else { replyHandler(nil, "cancelled"); return }
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                request.httpShouldHandleCookies = false
+                request.setValue(listing ? "https://www.douyin.com/" : "https://haohuo.jinritemai.com/", forHTTPHeaderField: "Referer")
+                if !cookies.isEmpty {
+                    request.setValue(HTTPCookie.requestHeaderFields(with: cookies)["Cookie"], forHTTPHeaderField: "Cookie")
+                }
+                if listing {
+                    guard let body = input["body"], body.utf8.count <= 65536 else { replyHandler(nil, "invalid page"); return }
+                    request.httpMethod = "POST"
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.httpBody = Data(body.utf8)
+                }
+                do {
+                    let (data, response) = try await URLSession.shared.data(for: request, delegate: ShopNoRedirect())
+                    guard current, let http = response as? HTTPURLResponse, data.count <= 8_000_000,
+                          let raw = String(data: data, encoding: .utf8) else { replyHandler(nil, "invalid response"); return }
+                    replyHandler(["status": http.statusCode, "raw": raw], nil)
+                } catch { replyHandler(nil, "network error") }
+            }
+        }
 
         private func end(_ rows: [NativeSyncParcel], _ error: String?) {
             guard !finished else { return }
@@ -109,7 +170,7 @@ struct ShopOrderReader: UIViewRepresentable {
                     if p.arrived { p.summaryStatus = .pending }
                     return p
                 }
-                guard ParcelAccounts.canSync(platform, accountID: self.reader.accountID) else { return }
+                guard self.current else { return }
                 UserDefaults.standard.set(output.cursor, forKey: key)
                 self.end(parcels, output.error)
             }
@@ -125,7 +186,7 @@ struct ShopOrderReader: UIViewRepresentable {
     const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
     const list = x => Array.isArray(x) ? x : [];
     const valid = (s,id) => /^[A-Za-z0-9-]{8,40}$/.test(s) && /[0-9]/.test(s) && s !== id && !/^1[3-9][0-9]{9}$/.test(s);
-    const stop = '请在账号页重新登录或完成商城安全验证';
+    const stop = platform==='douyin'?'抖音商城会话未获确认，请在账号页重新登录或完成安全验证':'请在账号页重新登录或完成商城安全验证';
     const unavailable = hw ? '华为商城未返回可读取的订单，请稍后重试' : mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
     if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
       return JSON.stringify({rows, cursor, error:stop});
@@ -135,7 +196,15 @@ struct ShopOrderReader: UIViewRepresentable {
     async function request(url, options={}) {
       const controller = new AbortController(), timer = setTimeout(()=>controller.abort(), 8000);
       try {
-        const response = await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
+        let response;
+        const transport=platform==='douyin'&&window.webkit?.messageHandlers?.shopRead;
+        try {
+          response=await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
+        } catch(e) {
+          if(!transport||controller.signal.aborted)throw e;
+          const r=await transport.postMessage({url,body:options.body||''});
+          response={ok:r.status===200,status:r.status,text:async()=>r.raw};
+        }
         if (response.status===401 || response.status===403) throw stop;
         if (!response.ok) throw unavailable;
         // Preserve order IDs beyond JavaScript's safe integer range.
@@ -291,15 +360,53 @@ struct ShopOrderReader: UIViewRepresentable {
       for(const o of orders.values())o.status ||= o.word||'';
     }
     const legacy='https://ec.snssdk.com', suffix='&b_type_new=0&device_id=0&is_outside=1';
+    function nextPage(root){
+      let params,session,end=false,budget=2500;
+      function visit(x,depth){
+        if(depth>10||--budget<0)return;
+        if(typeof x==='string'&&/^[\[{]/.test(x)){try{x=JSON.parse(x)}catch{return}}
+        if(!x||typeof x!=='object'||x.order_id||x.shop_order_id)return;
+        if(x.query_params)params??=x.query_params;
+        if(x.yata_session)session??=x.yata_session;
+        if(/^(false|0)$/.test(String(x.has_more)))end=true;
+        for(const [k,v] of Object.entries(x)){
+          if(!/(?:^|_)\d{16,20}$/.test(k)&&k!=='query_params')visit(v,depth+1);
+        }
+      }
+      visit(root,0);
+      return !end&&params?{params,session}:null;
+    }
     async function douyinOrders(){
-      try {
-        const body={ex_params:{is_split:'0',is_in_applet:false,is_in_first_applet_page:false,page_type:'YATA_Android',
-          query_type:1,order_list_params:{tab:3,is_first_enter:true},hide_guess_you_like:true,custom_dynamic_params:{}},yata_version:'1.23.9'};
-        dyOrders(await request('https://ec.ecombdapi.com/order/yata/orderListQuery',
-          {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}));
-      }catch(e){if(e===stop)throw stop}
-      if(!orders.size)dyOrders(await request(legacy+'/order/page?tab=delivery&page=0'+suffix));
+      let partial=false;
+      for(const tab of [3,2,0]){
+        let next=null;
+        const cursors=new Set();
+        for(let page=0;page<(tab===3?4:2);page++){
+          const body={ex_params:{is_split:'0',is_in_applet:false,is_in_first_applet_page:false,page_type:'YATA_Android',
+            query_type:1,order_list_params:{tab,is_first_enter:!next},hide_guess_you_like:true,
+            yata_session_id:next?.session,custom_dynamic_params:{}},yata_version:'1.23.9',query_params:next?.params};
+          try{
+            const data=await request('https://ec.ecombdapi.com/order/yata/orderListQuery',
+              {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+            const count=orders.size;
+            dyOrders(data);
+            next=nextPage(data);
+            if(!next||page&&orders.size===count||orders.size>=100)break;
+            const token=JSON.stringify(next.params);
+            if(cursors.has(token))break;
+            cursors.add(token);
+          }catch(e){if(e===stop)throw stop;partial=true;break}
+        }
+        if(orders.size>=100)break;
+      }
+      if(![...orders.values()].some(o=>o.status||o.mail)){
+        for(const tab of ['delivery','all']){
+          try{dyOrders(await request(legacy+'/order/page?tab='+tab+'&page=0'+suffix))}
+          catch(e){if(e===stop)throw stop;partial=true}
+        }
+      }
       if(!orders.size)throw unavailable;
+      if(partial)error='抖音部分订单页未能读取，已保留取得的订单';
     }
     async function details(o){
       if(hw)return hwDetails(o);
@@ -336,6 +443,9 @@ struct ShopOrderReader: UIViewRepresentable {
       const active=[...orders.values()].filter(o=>!o.closed&&o.status&&!/取消|关闭|已退款|退款成功|待付|未支付|待发货|等待发货|自提/.test(o.status));
       const done=o=>/已签收|已收货|交易成功|已完成/.test(o.status);
       active.sort((a,b)=>Number(done(a))-Number(done(b)));
+      if(!hw&&!mi&&active.some(o=>!done(o))) {
+        for(let i=active.length-1;i>=0;i--)if(done(active[i]))active.splice(i,1);
+      }
       const n=active.length;
       for(let i=0;i<Math.min(n,6);i++){
         const order=active[(start+i)%n];

@@ -17,6 +17,7 @@ struct NativeTrackLookup {
     var receiverCity: String = ""
     var receiverAddress: String = ""
     var provider: String = ""
+    var pickupCode: String = ""
 }
 @MainActor enum NativeTracking {
     private static var activeWaybills = Set<String>()
@@ -262,7 +263,7 @@ struct NativeTrackLookup {
         }
         func retain(_ value: NativeTrackLookup) {
             if value.nodes.isEmpty {
-                if statusOnly == nil && !value.latest.isEmpty { statusOnly = value }
+                if statusOnly == nil && (!value.latest.isEmpty || value.summaryStatus != nil) { statusOnly = value }
                 return
             }
             let candidate = TrackMerge.latest(value.nodes).flatMap { TrackMerge.date($0.time) } ?? .distantPast
@@ -289,8 +290,10 @@ struct NativeTrackLookup {
             }) {
             try Task.checkCancellation()
             let unchanged = newerThan != nil && TrackMerge.latest(native.nodes).flatMap { TrackMerge.date($0.time) } == newerThan
-            let checkWeb = native.provider == "拼多多" && unchanged && webParcel?.isTransit == true
-            if !checkWeb && (usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil)) {
+            let missingCode = webParcel?.isPending == true && webParcel?.displayCode.isEmpty == true &&
+                native.pickupCode.isEmpty && native.summaryStatus != .picked && native.summaryStatus != .signed
+            let checkWeb = native.provider == "拼多多" && ((unchanged && webParcel?.isTransit == true) || missingCode)
+            if !checkWeb && ((!native.pickupCode.isEmpty && webParcel?.isPending == true) || usable(native) || (native.nodes.isEmpty && native.summaryStatus != nil)) {
                 ParcelRunLog.record("物流查询", "来源平台返回 \(native.nodes.count) 条真实物流节点")
                 if !backgroundOnly { remember(mail) }
                 return native

@@ -129,7 +129,13 @@ enum ParcelRunLog {
         var cn = NativeSyncParcel(source: "cainiao")
         cn.accountID = "shop"
         cn.mailNo = mail
+        cn.latest = "等待揽收"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
         cn.latest = "运输中"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.company = "测试快递"
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.isTransit == true)
         cn.tracks = [TrackNode(time: now, text: "您的运单已取消")]
@@ -256,6 +262,38 @@ enum ParcelRunLog {
             $0.uuid == attempted.uuid ? 1 : 0
         }
         precondition(prioritized.map(\.uuid) == [waiting.uuid, attempted.uuid, pendingParcel.uuid])
+        let recent = TrackNode(time: "1800000000", text: "【甲驿站】待取件")
+        let prior = TrackNode(time: "1799999000", text: "【甲驿站】待取件，取件码：1-23-456")
+        precondition(TrackMerge.pickupInRoute([recent, prior]) == "1-23-456")
+        precondition(TrackMerge.pickupInRoute([recent, TrackNode(time: "", text: "运输中"), prior]) == nil)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: "", text: "【乙驿站】待取件"), prior]) == nil)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: "", text: "待取件，取件码：13800000000")]) == nil)
+        store.snapshot = Snapshot()
+        var noCode = buyer
+        noCode.tracks = [recent, prior]
+        noCode.latest = recent.text
+        noCode.providerEvent = Date()
+        Sync.merge([noCode])
+        precondition(store.snapshot.parcels.first?.displayCode == "1-23-456")
+        store.snapshot = Snapshot()
+        noCode.tracks = [recent]
+        Sync.merge([noCode])
+        precondition(store.snapshot.parcels.first?.displayCode.isEmpty == true)
+        var supplement = cn
+        supplement.latest = "待取件"
+        supplement.summaryStatus = .pending
+        supplement.code = "2-34-567"
+        supplement.arrived = true
+        supplement.providerEvent = Date()
+        Sync.merge([supplement])
+        precondition(store.snapshot.parcels.count == 1)
+        precondition(store.snapshot.parcels.first?.displayCode == "2-34-567")
+        store.snapshot = Snapshot()
+        var lost = active
+        lost.latest = "已丢失"
+        lost.tracks = []
+        Sync.merge([active, lost, active])
+        precondition(store.snapshot.parcels.first?.closed == "已丢失")
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

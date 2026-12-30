@@ -560,8 +560,10 @@ enum SyncJSON {
                 newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment) ||
                 row.tracks.contains { ShipmentImport.reverseShipment($0.text) })
             let completedPdd = row.source == "pdd" && ShipmentImport.pddCompleted(row.orderStatus)
+            let inactiveCN = row.source == "cainiao" && ["已拒收", "已退回", "已丢失"].contains(row.latest)
             let closure: String?
-            if cancelled { closure = "已取消" }
+            if inactiveCN { closure = row.latest }
+            else if cancelled { closure = "已取消" }
             else if reverse { closure = "退货物流" }
             else if completedPdd && !wasArrived && row.tracks.isEmpty { closure = "订单已完成" }
             else {
@@ -602,7 +604,7 @@ enum SyncJSON {
                           old.trackingAccountIDs.count <= 1,
                           old.retainedLocally != true else { continue }
                 }
-                if cancelled || reverse {
+                if cancelled || reverse || inactiveCN {
                     // Compare real event times, never the local refresh time.
                     if let existing = byMail ?? byOrder ?? priorStation,
                        let known = TrackMerge.latest(existing.trackNodes).flatMap({ TrackMerge.date($0.time) }),
@@ -629,6 +631,15 @@ enum SyncJSON {
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
                 || (row.orderStatus.contains("已签收") && !wasArrived)
+            if previous == nil && row.source == "cainiao" && !wasArrived {
+                let hasMovement = ShipmentImport.movingEvidence(row.latest) || ShipmentImport.movingEvidence(newestTrack)
+                let genericOnly = row.tracks.isEmpty && row.providerEvent == nil && row.company.isEmpty &&
+                    ["运输中", "TRANSIT", "IN_TRANSIT", "TRANSPORT"].contains(row.latest.uppercased())
+                if !hasMovement || genericOnly {
+                    historicalSkipped += 1
+                    continue
+                }
+            }
             if previous == nil && row.source == "pdd" && !wasArrived {
                 let active = ["已发货", "待收货", "运输中", "派送中", "配送中", "在途", "已揽收", "已揽件"]
                 let evidence = [row.orderStatus, row.latest, newestTrack].contains { label in
@@ -1079,12 +1090,12 @@ enum SyncJSON {
                     do {
                         let detail = try await pddTrack(mail, accountID: id,
                             orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? "")
-                        guard !detail.nodes.isEmpty || detail.status != nil else {
+                        guard !detail.nodes.isEmpty || detail.status != nil || !detail.code.isEmpty else {
                             throw NativeSyncError.badResponse("未返回可用轨迹")
                         }
                         result = NativeTrackLookup(mailNo: mail, company: detail.company,
                             shipperCode: "", latest: detail.latest, nodes: detail.nodes,
-                            summaryStatus: detail.status, provider: "拼多多")
+                            summaryStatus: detail.status ?? (detail.code.isEmpty ? nil : .pending), provider: "拼多多", pickupCode: detail.code)
                     } catch {
                         if Task.isCancelled { return nil }
                         let failure = error as? NativeSyncError ?? .unavailable("请求失败")

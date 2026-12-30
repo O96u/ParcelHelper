@@ -5,6 +5,58 @@ import WebKit
 // pddDiscoverOrders -> pddFetchPackage(goods_express.html) -> merge.
 // Only physical shipments with real tracking numbers or pickup codes are saved.
 
+// Observe the official page's own cabinet response. Never replay requests or store response bodies.
+private enum PddCabinet {
+    @MainActor static func install(_ configuration: WKWebViewConfiguration) {
+        configuration.userContentController.addUserScript(WKUserScript(source: script,
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+
+    static let script = #"""
+    (function(){
+      if(location.origin!=='https://mobile.yangkeduo.com'||location.pathname!=='/goods_express.html'||window.top!==window)return;
+      const page=new URL(location.href), order=page.searchParams.get('order_sn');
+      if(!order)return;
+      function cabinet(url){
+        try{
+          const u=new URL(url,location.href);
+          if(u.origin===location.origin&&u.pathname.includes('/express/cabinet/'))return u;
+        }catch{}
+      }
+      function accept(u,json){
+        const data=json?.result||json?.data?.result||json?.data;
+        const code=String(data?.code||'').trim();
+        if(!/^[A-Za-z0-9][A-Za-z0-9_-]{2,15}$/.test(code)||!/\d/.test(code))return;
+        const sn=String(data.order_sn||data.orderSn||u.searchParams.get('order_sn')||'');
+        if(sn&&sn!==order)return;
+        const mail=String(data.tracking_number||data.trackingNumber||data.mailNo||u.searchParams.get('tracking_number')||'').trim().toUpperCase();
+        const target=String(page.searchParams.get('tracking_number')||'').trim().toUpperCase();
+        if(mail&&target&&mail!==target)return;
+        if(!mail&&(!target||sn!==order))return;
+        window.__phCabinet={order,mail:mail||target,code};
+      }
+      if(window.fetch){
+        const original=window.fetch;
+        window.fetch=function(input,...args){
+          const u=cabinet(input?.url||input), pending=original.call(this,input,...args);
+          if(u)pending.then(r=>{if(r.ok&&!r.redirected)return r.clone().json().then(j=>accept(u,j))}).catch(()=>{});
+          return pending;
+        };
+      }
+      if(window.XMLHttpRequest){
+        const open=XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open=function(method,url,...args){
+          const result=open.call(this,method,url,...args), u=cabinet(url);
+          if(u)this.addEventListener('load',function(){
+            try{if(this.status===200&&this.responseURL===u.href)accept(u,this.responseType==='json'?this.response:JSON.parse(this.responseText))}catch{}
+          },{once:true});
+          return result;
+        };
+      }
+    })();
+    """#
+}
+
 fileprivate struct PddDetectedOrder: Codable {
     var shipped: Bool {
         ["待收货", "运输中", "已发货", "派送中", "待取件", "待自提", "配送中"].contains(where: status.contains)
@@ -116,6 +168,7 @@ struct PddOrderSyncPage: View {
         let reader = PddOrdersWebView.Coordinator(accountID: account, checkpoint: { _ in },
             onResult: { outcome = $0 }, onProgress: { _ in })
         let config = WKWebViewConfiguration()
+        PddCabinet.install(config)
         config.websiteDataStore = ParcelAccounts.webStore(for: "pdd", accountID: account)
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 680), configuration: config)
         defer {
@@ -144,13 +197,15 @@ struct PddOrderSyncPage: View {
                     }
                     let nodes = row.tracks ?? []
                     let label = row.latest ?? ""
-                    let status: TrackingStatus? = ShipmentImport.reverseShipment(label) ? .returned : Parcel.trackingStatus(label)
+                    let code = NativeParcelSync.normalizedCode(row.pickupCode ?? "")
+                    let status: TrackingStatus? = ShipmentImport.reverseShipment(label) ? .returned :
+                        (Parcel.trackingStatus(label) ?? (code.isEmpty ? nil : .pending))
                     guard !nodes.isEmpty || status != nil else {
                         throw NativeSyncError.badResponse("网页未返回有效物流节点")
                     }
                     ParcelRunLog.record("拼多多", "单件网页核验成功，轨迹 \(nodes.count) 条")
                     return NativeTrackLookup(mailNo: mail, company: row.company ?? "", shipperCode: "",
-                        latest: label, nodes: nodes, summaryStatus: status, provider: "拼多多订单网页")
+                        latest: label, nodes: nodes, summaryStatus: status, provider: "拼多多订单网页", pickupCode: code)
                 }
             }
             try await Task.sleep(nanoseconds: 200_000_000)
@@ -208,6 +263,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
     }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        PddCabinet.install(config)
         config.websiteDataStore = ParcelAccounts.webStore(for: "pdd", accountID: accountID)
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
@@ -737,7 +793,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
             login:login,blocked:blocked,extraMails:Array.from(extra),
             mailNo:matchesTarget(sh)?mail:"",
             company:string(sh.shippingName||sh.shipping_name||''),
-            pickupCode:string(cabinet.code||''),
+            pickupCode:string(cabinet.code||((window.__phCabinet?.order===orderSn&&
+              window.__phCabinet.mail===mail.trim().toUpperCase()&&matchesTarget(sh))?window.__phCabinet.code:'')),
             station:string(cabinet.companyName||cabinet.address||''),
             latest:latest,
             shippingSignals:[sh.pickupStatusDesc,sh.pickup_status_desc,sh.bizType,sh.biz_type,sh.deliveryType,sh.delivery_type,
