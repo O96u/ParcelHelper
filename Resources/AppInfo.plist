@@ -5,7 +5,7 @@
 	<key>FeedbackEnabled</key>
 	<true/>
 	<key>FeedbackEndpoint</key>
-	<string></string>
+	<string>https://issue.muxui.workers.dev/feedback</string>
 	<key>CFBundleDisplayName</key>
 	<string>包裹助手</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>

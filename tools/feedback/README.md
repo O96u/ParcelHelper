@@ -1,17 +1,27 @@
-# 应用内问题反馈
+# ParcelHelper 问题反馈
 
-设置入口由 Resources/AppInfo.plist 的 FeedbackEnabled 控制。设为 false 后下次构建隐藏入口。FeedbackEndpoint 留空时，应用只在用户确认后打开 GitHub 工单编辑页，截图需手动粘贴。用户可检查和修改内容，登录 GitHub 后自行发布。
+## Cloudflare 网页部署
 
-## 启用免登录提交
+1. 在 GitHub 创建自用 GitHub App，关闭 Webhook，仓库权限只选 Issues 读写，保留默认 Metadata 读取。把 App 安装到 O96u/ParcelHelper，记录数字 App ID，生成并安全保存私钥。工单作者由实际安装的 App 决定。不要上传私钥到仓库、客户端、工单或聊天。
+2. 创建私有 R2 桶 parcelhelper-feedback，在 Worker 的绑定页添加 R2 存储桶，变量名 FEEDBACK。为 limits/ 添加 1 天到期规则，为 requests/ 添加 7 天到期规则。images/ 按隐私说明约定的保留期处理，过期将使旧工单的截图失效。
+3. 在 Worker 的「设置 → 变量和机密」设置下列项目。所有名称区分大小写。
 
-1. 在本目录运行 `node worker.test.mjs`，测试使用模拟存储和 GitHub 响应。
-2. 登录 Cloudflare 并开通 R2。执行 `npx wrangler r2 bucket create parcelhelper-feedback`，保持存储桶私有。建议配置生命周期规则，requests/ 保留 7 天，images/ 使用项目明确告知用户的保留期。删除图片会使已发布工单的对应图片链接失效。
-3. 使用专门的 GitHub 机器人账号签发仅限 O96u/ParcelHelper 的细粒度令牌，仅授予 Issues 读写和默认元数据读取权限。运行 `npx wrangler deploy` 部署默认关闭的服务，然后用 `npx wrangler secret put GITHUB_TOKEN` 交互输入令牌。不要把令牌写入仓库、App 或构建参数。
-4. 核对 wrangler.toml 里的限流命名空间未与其他服务共用，再将 ENABLED 改为字符串 true 并重新部署。将 FeedbackEndpoint 设置为部署的 HTTPS 地址加 /feedback，然后在下一版构建前检查配置。
-5. 联调请先使用测试仓库和相应机器人权限，调整测试副本中的固定仓库地址。检查取消、重复点击、部分字段为空、图片预览、网络超时、限流及返回工单编号。正式环境不会根据客户端参数改变目标仓库。
+| 名称 | 类型 | 内容 |
+| --- | --- | --- |
+| GITHUB_APP_ID | 文本 | 数字 App ID，不是 Client ID |
+| GITHUB_PRIVATE_KEY | 机密 | 完整 PEM，含首尾标记，支持 GitHub 下载的 PKCS#1 和 PKCS#8 |
+| GITHUB_INSTALLATION_ID | 文本，可省略 | 安装 ID。省略时自动向 GitHub 查询 |
+| ENABLED | 文本 | true 启用，false 暂停新反馈 |
 
-## 数据与停用
+4. 复制本目录 worker.mjs 全文，替换 Cloudflare 在线编辑器中的 worker.js，保存并部署。无需安装依赖、开启 Node.js 兼容模式或绑定 LIMIT。删除不再使用的 GITHUB_TOKEN，如果曾为此创建个人令牌，请在 GitHub 撤销。
+5. 浏览器打开 https://issue.muxui.workers.dev/ 应看到 JSON。enabled 只反映开关，不能证明私钥或权限有效。App 使用 POST https://issue.muxui.workers.dev/feedback。成功返回 HTTP 201 和工单编号。正式联调会创建公开 Issue，避免提交个人信息。
 
-反馈将以机器人身份公开发帖。上线前更新隐私说明，明确平台、设备信息、用户填写的文字和可选截图会经 Cloudflare 发送至 GitHub，截图通过随机链接公开访问。截图脱敏依赖本地识别，仍需人工检查。不要记录请求正文、图片、凭据或用户 IP。限制每个来源每分钟 3 次，属于边缘限流，不能保证防止分布式滥用。对大量滥用应在 Cloudflare 加入额外限制或暂停接收。
+## 验证和维护
 
-将 ENABLED 改为字符串 false 并重新部署可暂停新提交，旧图片链接仍然可读。如需删除某张截图，按工单中的 images/ 路径删除对应 R2 对象并处理 GitHub 上的公开引用。若 GitHub 创建结果不确定，Worker 保留请求标识，防止自动重复提交。确认未发布后再清理对应 requests/ 记录或重新编辑后提交。
+使用 Node.js 22 或更高版本执行 `node worker.test.mjs`。测试使用临时密钥、模拟 GitHub 和模拟 R2，不创建真实工单。若改用 Wrangler，需在 wrangler.toml 对齐现有 Worker 名称、变量及桶配置，避免覆盖控制台设置。
+
+- 400/413/415 表示内容、大小或格式有误。409 表示该请求正在处理或上次结果未知。429 表示已限流。503 请核对开关、R2 绑定、App ID、私钥、安装范围及权限。502 请检查 R2 或 GitHub 服务。不要在日志中打印请求正文、私钥或令牌。
+- R2 每个来源 IP 每个自然分钟最多接受 3 次格式有效的提交尝试，包括重试。限流使用条件写入，键中保存按分钟计算的摘要。写入会产生 R2 操作费用，不能防止分布式滥用。必要时增加 Cloudflare 边缘防护。
+- 工单以机器人身份公开，截图通过随机地址公开读取。自动遮盖可能遗漏，提交前请检查预览。删除图片时按链接中的 images/ 路径删除对象，并处理 GitHub 上的引用。
+- 遇到不确定的发布结果，先检查工单列表，再决定是否重试。requests/ 用于防止相同请求重复发布。
+- 将 ENABLED 改为 false 停止新提交，旧图片仍可读取。Resources/AppInfo.plist 中的 FeedbackEnabled 控制下次构建是否显示入口，FeedbackEndpoint 留空则改用 GitHub 网页确认。

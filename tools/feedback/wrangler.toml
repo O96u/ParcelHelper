@@ -1,17 +1,12 @@
-name = "parcelhelper-feedback"
+name = "issue"
 main = "worker.mjs"
 compatibility_date = "2025-04-01"
 
 [vars]
 ENABLED = "false"
+# Set the numeric App ID before deploying with Wrangler. Use a secret for GITHUB_PRIVATE_KEY.
+GITHUB_APP_ID = ""
 
 [[r2_buckets]]
 binding = "FEEDBACK"
 bucket_name = "parcelhelper-feedback"
-
-[[ratelimits]]
-name = "LIMIT"
-namespace_id = "13201"
-[ratelimits.simple]
-limit = 3
-period = 60
