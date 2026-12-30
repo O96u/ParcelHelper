@@ -539,8 +539,22 @@ enum SyncJSON {
             let trackKind = arrivalKind(newestTrack)
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
             let wasArrived = row.arrived || (!code.isEmpty && codeKey(code) != codeKey(mail)) || kind == "arrived" || trackingStatus == .pending
-            let closure = ["已取消", "退款成功", "已关闭", "退货成功"].first {
-                row.latest.contains($0) || row.orderStatus.contains($0)
+            let signals = [row.latest, newestTrack, row.orderStatus]
+            let cancelled = row.source == "cainiao" && signals.contains(where: ShipmentImport.cancelledWaybill)
+            let reverse = row.source == "pdd" && (row.summaryStatus == .returned ||
+                newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment))
+            let closure: String?
+            if cancelled { closure = "已取消" }
+            else if reverse { closure = "退货物流" }
+            else {
+                closure = ["已取消", "退款成功", "已关闭", "退货成功"].first { marker in
+                    [row.latest, row.orderStatus].contains { text in
+                        if marker == "已取消" && (row.source == "cainiao" || row.source == "pdd") {
+                            return ShipmentImport.cancelledWaybill(text)
+                        }
+                        return text.contains(marker)
+                    }
+                }
             }
             let normalizedMail = SyncJSON.isMail(mail) ? mail : ""
             let byMail = normalizedMail.isEmpty ? nil : mailIndex[normalizedMail].map { working[$0] }
@@ -564,8 +578,10 @@ enum SyncJSON {
             } : nil
             let previous = byMail ?? byOrder ?? priorStation ?? byCode
             if let closure {
-                if var existing = previous, !existing.isDone, !existing.isSigned, existing.closed != closure {
+                // Pickup codes are reused. Never close a parcel solely on a code match.
+                if var existing = byMail ?? byOrder ?? priorStation, !existing.isDone, !existing.isSigned, existing.closed != closure {
                     existing.closed = closure
+                    notificationChanges.removeAll { $0.1.uuid == existing.uuid }
                     SyncProgress.shared.changed(existing.uuid, new: false)
                     pendingWrites.append(existing)
                     if let index = working.firstIndex(where: { $0.uuid == existing.uuid }) { working[index] = existing }

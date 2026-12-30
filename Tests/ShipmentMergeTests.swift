@@ -122,6 +122,38 @@ enum ParcelRunLog {
         Sync.item["pickup_status"] = 1
         let inactive = try await Sync.pddPackages(accountID: "friend")
         precondition(inactive.isEmpty)
+        store.snapshot = Snapshot()
+        var cn = NativeSyncParcel(source: "cainiao")
+        cn.accountID = "shop"
+        cn.mailNo = mail
+        cn.latest = "运输中"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        cn.tracks = [TrackNode(time: now, text: "您的运单已取消")]
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        store.snapshot = Snapshot()
+        cn.latest = "CANCELLED"
+        cn.tracks = []
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        precondition(!ShipmentImport.cancelledWaybill("退货申请已取消"))
+        precondition(!ShipmentImport.reverseShipment("七天无理由退货"))
+        precondition(!ShipmentImport.reverseShipment("退货已取消"))
+        Sync.item = ["tracking_number": mail, "pick_code": "12-34", "is_return": 1]
+        Sync.response = [:]
+        let reverseRows = try await Sync.pddPackages(accountID: "friend")
+        precondition(reverseRows.count == 1)
+        Sync.merge(reverseRows)
+        precondition(store.snapshot.parcels.isEmpty)
+        Sync.merge(detailCode)
+        precondition(store.snapshot.parcels.first?.isPending == true)
+        var otherWaybill = reverseRows[0]
+        otherWaybill.mailNo = "SF9988776655"
+        Sync.merge([otherWaybill])
+        precondition(store.snapshot.parcels.first?.isPending == true)
+        Sync.merge(reverseRows)
+        precondition(store.snapshot.parcels.first?.closed == "退货物流")
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

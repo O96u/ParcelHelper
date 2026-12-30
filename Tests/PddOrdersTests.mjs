@@ -69,6 +69,13 @@ const split=await read(detail,{rawData:{store:{traceData:{shipping:{trackingNumb
     {tracking_number:'JD123456789'},{tracking_number:'BAD123456',order_sn:'261229-999999'}]}};
 });
 assert.deepEqual(split.extraMails,['JD123456789']);
+const reverse=await read(detail,{rawData:{store:{shipping:{trackingNumber:'SF123456789',is_return:1,
+  timeForecast:{traceStatusDesc:'待取件',orderDetailStatusDesc:'退货物流'}},cabinetData:{code:'12-34'}}}});
+assert.ok(reverse.shippingSignals.includes('RETURN'));
+assert.ok(reverse.shippingSignals.includes('退货物流'));
+const forward=await read(detail,{rawData:{store:{shipping:{trackingNumber:'SF123456789',is_return:false},
+  goodsName:'退货物流保障'}}},'申请退货 退货物流');
+assert.deepEqual(forward.shippingSignals,[]);
 let external=0;
 await read(list,{},'','/orders.html',[],()=>{external++},'https://example.org');
 assert.equal(external,0);

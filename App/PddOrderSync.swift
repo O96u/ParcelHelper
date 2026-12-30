@@ -377,7 +377,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     p.company = detail.company
                     p.pickupCode = detail.pickupCode
                     p.station = detail.station
-                    p.latest = detail.latest.isEmpty ? nil : detail.latest
+                    if detail.shippingSignals.contains(where: ShipmentImport.reverseShipment) {
+                        p.latest = "退货物流"
+                    } else {
+                        p.latest = detail.latest.isEmpty ? nil : detail.latest
+                    }
                     p.tracks = detail.tracks
                 }
                 if p.trackingNumber.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
@@ -413,6 +417,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
             let pickupCode: String
             let station: String
             let latest: String
+            let shippingSignals: [String]
             let tracks: [TrackNode]
         }
 
@@ -572,6 +577,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
             pickupCode:string(cabinet.code||''),
             station:string(cabinet.companyName||cabinet.address||''),
             latest:latest,
+            shippingSignals:[sh.shippingStatusDesc,sh.shipping_status_desc,sh.statusDesc,sh.status_desc,
+              sh.shippingType,sh.shipping_type,sh.packageType,sh.package_type,sh.logisticsType,sh.logistics_type,
+              forecast.traceStatusDesc,forecast.trace_status_desc,forecast.orderDetailStatusDesc,forecast.order_detail_status_desc,
+              [sh.isReturn,sh.is_return,sh.isReturnShipping,sh.is_return_shipping,sh.isReverse,sh.is_reverse]
+                .some(function(flag){return /^(1|true)$/i.test(string(flag))})?'RETURN':''].filter(function(x){return typeof x==='string'&&x}),
             tracks:rows
           });
         })()

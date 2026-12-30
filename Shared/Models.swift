@@ -31,6 +31,28 @@ enum TrackingStatus: String, Codable, Hashable, Sendable {
 }
 
 enum ShipmentImport {
+    // Only provider status fields or the newest event, never product names or past scans.
+    static func cancelledWaybill(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if ["CANCEL", "CANCELLED", "CANCELED", "ORDER_CANCEL", "ORDER_CANCELLED",
+            "ORDER_CANCELED", "WAYBILL_CANCEL", "PACKAGE_CANCEL", "已取消", "已撤销", "已作废",
+            "取消成功", "取消寄件", "已取消寄件", "已取消发货"].contains(value) { return true }
+        guard value.contains("取消") || value.contains("撤销") || value.contains("作废") else { return false }
+        return value.range(of: #"(?:快递单|快递|运单|寄件订单|包裹|物流订单|快件|寄件|发货|揽收|快递订单)(?:已被|已经|已|被)?(?:取消|撤销|作废)(?:成功)?(?:$|[，。！,：:；\s])|^(?:您的?|该|此)?订单已取消|^(?:您|寄件人|发件人|商家|卖家|用户)?已取消(?:该|此|本)?(?:运单|快递单|订单|寄件|发货)"#, options: .regularExpression) != nil
+    }
+
+    static func reverseShipment(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["RETURN", "RETURNING", "RETURNED", "RETURN_SHIPPING", "REVERSE",
+            "退货", "退件", "退货中", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
+        if ["退货申请已取消", "退货已取消", "取消退货", "退货物流已取消", "退货取消"].contains(where: value.contains) { return false }
+        return Parcel.isReturn(value) || ["退货物流", "退货运单", "退货快递", "退货包裹", "退货寄件",
+            "退货运输中", "退货已发出", "退货已寄出", "退货已签收", "退货成功", "退回卖家",
+            "寄回商家", "寄回卖家", "逆向物流", "商家已签收退货"].contains(where: value.contains)
+    }
+
     static func finishedOrder(_ status: String) -> Bool {
         let value = status.trimmingCharacters(in: .whitespacesAndNewlines)
         // 确认收货 is also an available action on a shipment in transit.
