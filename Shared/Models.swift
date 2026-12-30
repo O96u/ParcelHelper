@@ -79,17 +79,23 @@ enum TrackMerge {
         cache.setObject(CachedDate(parsed), forKey: value as NSString)
         return parsed
     }
+    // Configure once instead of rebuilding formatters for every cold-cache event.
+    private static let formatters: [DateFormatter] = [
+        "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss",
+        "yyyy/MM/dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd"
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = format
+        return formatter
+    }
     private static func parseDate(_ value: String) -> Date? {
         if let epoch = Double(value), epoch > 1_000_000_000 {
             return Date(timeIntervalSince1970: epoch > 1_000_000_000_000 ? epoch / 1000 : epoch)
         }
-        let iso = ISO8601DateFormatter()
-        if let date = iso.date(from: value) { return date }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd"] {
-            formatter.dateFormat = format
+        if value.contains("T"), let date = ISO8601DateFormatter().date(from: value) { return date }
+        for formatter in formatters {
             if let date = formatter.date(from: value) { return date }
         }
         return nil
@@ -370,8 +376,8 @@ struct Parcel: Codable, Identifiable, Hashable {
         return status ?? summary ?? (signedText(text) ? .signed : nil)
     }
 
-    private enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed }
-    private var lifecycle: Lifecycle {
+    enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed }
+    var lifecycle: Lifecycle {
         if pickedByUser || status == 2 { return .picked }
         if let closed, !closed.isEmpty { return .closed }
         switch currentTrackingStatus {
@@ -428,37 +434,142 @@ struct Parcel: Codable, Identifiable, Hashable {
         if mail.range(of: #"^[A-Z]{2}\d{9}CN$"#, options: .regularExpression) != nil { return "EMS" }
         return "快递包裹"
     }
-    var firstStationArrival: Date? {
-        trackNodes.compactMap { node -> Date? in
-            guard Self.trackingStatus(node.text, reported: node.status) == .pending else { return nil }
-            return TrackMerge.date(node.time)
-        }.min()
+    // Routes may be unordered. Classify each dated event once and keep
+    // possible endpoints until the earliest collection is known.
+    fileprivate struct EventKind {
+        let collection: Bool
+        let status: TrackingStatus?
     }
+    fileprivate func routeTiming(using kinds: inout [TrackNode: EventKind]) -> (arrival: Date?, shipping: TimeInterval?) {
+        var start: Date?, arrival: Date?
+        var ends: [Date] = []
+        for node in trackNodes {
+            guard let date = TrackMerge.date(node.time) else { continue }
+            // The same carrier wording often appears in many shipments.
+            // Classifications depend on text and reported state, not time.
+            let key = TrackNode(time: "", text: node.text, status: node.status)
+            let kind: EventKind
+            if let cached = kinds[key] {
+                kind = cached
+            } else {
+                kind = EventKind(collection: ["已揽收", "揽收成功", "已收寄"].contains(where: node.text.contains),
+                                 status: Self.trackingStatus(node.text, reported: node.status))
+                if kinds.count < 1024 { kinds[key] = kind }
+            }
+            if kind.collection { start = min(start ?? date, date) }
+            switch kind.status {
+            case .pending:
+                arrival = min(arrival ?? date, date)
+                ends.append(date)
+            case .picked, .signed, .delivered: ends.append(date)
+            default: break
+            }
+        }
+        guard let start, let end = ends.lazy.filter({ $0 >= start }).min() else { return (arrival, nil) }
+        return (arrival, end.timeIntervalSince(start))
+    }
+    private var routeTiming: (arrival: Date?, shipping: TimeInterval?) {
+        var kinds: [TrackNode: EventKind] = [:]
+        return routeTiming(using: &kinds)
+    }
+    var firstStationArrival: Date? { routeTiming.arrival }
     var pickupDuration: TimeInterval? {
         guard isDone, let pickedAt, let arrival = firstStationArrival,
               pickedAt / 1000 >= arrival.timeIntervalSince1970 else { return nil }
         return pickedAt / 1000 - arrival.timeIntervalSince1970
     }
-    var shippingDuration: TimeInterval? {
-        let dated = trackNodes.compactMap { node -> (Date, TrackNode)? in
-            guard let date = TrackMerge.date(node.time) else { return nil }
-            return (date, node)
-        }
-        let starts = dated.filter { ["已揽收", "揽收成功", "已收寄"].contains(where: $0.1.text.contains) }.map { $0.0 }
-        guard !isOtherStatus else { return nil }
-        let ends = dated.filter {
-            switch Self.trackingStatus($0.1.text, reported: $0.1.status) {
-            case .picked, .signed, .delivered, .pending: return true
-            default: return false
-            }
-        }.map { $0.0 }
-        guard let start = starts.min(), let end = ends.filter({ $0 >= start }).min() else { return nil }
-        return end.timeIntervalSince(start)
-    }
+    var shippingDuration: TimeInterval? { isOtherStatus ? nil : routeTiming.shipping }
     var stationText: String { !courierStationName.isEmpty ? courierStationName : (!address.isEmpty ? address : "其他驿站") }
     var displayCode: String { code == mailNo ? "" : code }
 }
 enum ParcelStatistics {
+    struct Report: Sendable {
+        var total = 0, signed = 0, pending = 0, inTransit = 0, picked = 0
+        var months: [(String, Int)] = []
+        var monthCount: Int { months.last?.1 ?? 0 }
+        var ranking: [(String, Int)] = []
+        var shipping = DurationSummary(), pickup = DurationSummary()
+        var arrivalCount = 0
+        var averageArrivalMinute: Int?
+    }
+
+    struct DurationSummary: Sendable {
+        var count = 0
+        var seconds: TimeInterval = 0
+        mutating func add(_ duration: TimeInterval) {
+            count += 1
+            seconds += duration
+        }
+    }
+
+    // Nonisolated async work runs on the cooperative executor. The view's
+    // task owns cancellation, so obsolete reports stop on range/data changes.
+    nonisolated static func report(parcels: [Parcel], stations: [Station], range: String,
+                                   now: Date = Date(), calendar: Calendar = .current) async throws -> Report {
+        let start: Date?
+        switch range {
+        case "month": start = calendar.dateInterval(of: .month, for: now)?.start
+        case "quarter": start = calendar.date(byAdding: .month, value: -3, to: now)
+        case "year": start = calendar.dateInterval(of: .year, for: now)?.start
+        default: start = nil
+        }
+        let lower = start ?? .distantPast
+        var clock = Calendar(identifier: .gregorian)
+        clock.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let names = Dictionary(stations.map { ($0.id, $0.courierStationName) },
+                               uniquingKeysWith: { first, _ in first })
+        var counts: [String: Int] = [:]
+        var samples: [Int] = []
+        // Scope this cache to one report so custom keywords never go stale.
+        var kinds: [TrackNode: Parcel.EventKind] = [:]
+        var result = Report()
+        let monthStarts = (0..<5).reversed().compactMap { offset -> Date? in
+            guard let date = calendar.date(byAdding: .month, value: -offset, to: now) else { return nil }
+            return calendar.dateInterval(of: .month, for: date)?.start
+        }
+        result.months = monthStarts.map { ("\(calendar.component(.month, from: $0))月", 0) }
+        for parcel in parcels where parcel.type == "delivery" {
+            try Task.checkCancellation()
+            let state = parcel.lifecycle
+            let included = parcel.createdAt >= lower.timeIntervalSince1970 * 1000
+            if included {
+                result.total += 1
+                switch state {
+                case .picked: result.picked += 1
+                case .signed: result.signed += 1
+                case .pending: result.pending += 1
+                case .transit: result.inTransit += 1
+                default: break
+                }
+            }
+            switch state {
+            case .closed, .returned, .exception: continue
+            default: break
+            }
+            let timing = parcel.routeTiming(using: &kinds)
+            if included, let duration = timing.shipping { result.shipping.add(duration) }
+            if let arrival = timing.arrival, arrival >= lower, arrival <= now {
+                let parts = clock.dateComponents([.hour, .minute], from: arrival)
+                if let hour = parts.hour, let minute = parts.minute { samples.append(hour * 60 + minute) }
+            }
+            // Pickups and arrivals use event dates even for older orders.
+            guard state == .picked, let timestamp = parcel.pickedAt else { continue }
+            let date = Date(timeIntervalSince1970: timestamp / 1000)
+            guard date >= lower, date <= now else { continue }
+            if let arrival = timing.arrival, date >= arrival { result.pickup.add(date.timeIntervalSince(arrival)) }
+            if let i = monthStarts.lastIndex(where: { $0 <= date }) { result.months[i].1 += 1 }
+            if parcel.stationText != "其他驿站" || !parcel.courierStationUuid.isEmpty {
+                counts[names[parcel.courierStationUuid] ?? parcel.stationText, default: 0] += 1
+            }
+        }
+        result.ranking = counts.sorted { a, b in
+            a.value == b.value ? a.key < b.key : a.value > b.value
+        }.prefix(3).map { ($0.key, $0.value) }
+        result.arrivalCount = samples.count
+        result.averageArrivalMinute = circularMeanMinute(samples)
+        return result
+    }
+
     static func circularMeanMinute(_ values: [Int]) -> Int? {
         let valid = values.filter { (0..<1440).contains($0) }
         guard !valid.isEmpty else { return nil }

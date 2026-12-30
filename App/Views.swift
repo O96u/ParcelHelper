@@ -292,23 +292,7 @@ struct PickupHome: View {
     @AppStorage("native.id.pdd.enabled") private var showPddIdentity = true
     @AppStorage("native.id.jd.enabled") private var showJDIdentity = true
 
-    private var pending: [Parcel] {
-        store.snapshot.parcels
-            .filter { $0.type == "delivery" && $0.isPending }
-            .sorted { ($0.arrivedAt ?? $0.createdAt) > ($1.arrivedAt ?? $1.createdAt) }
-    }
-    private var picked: [Parcel] {
-        store.snapshot.parcels.filter { $0.type == "delivery" && $0.isDone }
-    }
-    private var monthPicked: Int {
-        picked.filter {
-            guard let timestamp = $0.pickedAt else { return false }
-            return Calendar.current.isDate(
-                Date(timeIntervalSince1970: timestamp / 1000),
-                equalTo: Date(), toGranularity: .month)
-        }.count
-    }
-    private var groups: [PickupGroup] {
+    private func groups(for pending: [Parcel]) -> [PickupGroup] {
         let grouped = Dictionary(grouping: pending) { parcel -> String in
             let text = [parcel.address, parcel.courierStationName, parcel.smsContent]
                 .joined(separator: " ")
@@ -326,6 +310,9 @@ struct PickupHome: View {
     }
 
     var body: some View {
+        let summary = pickupSummary()
+        let pending = summary.pending
+        let groups = self.groups(for: pending)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
@@ -344,8 +331,8 @@ struct PickupHome: View {
                     symbol: "tray.and.arrow.down.fill"
                 )
                 HStack(spacing: 10) {
-                    statChip("本月已取", value: "\(monthPicked)", symbol: "checkmark.circle.fill", tint: PH.green)
-                    statChip("累计已取", value: "\(picked.count)", symbol: "archivebox.fill", tint: accent)
+                    statChip("本月已取", value: "\(summary.monthPicked)", symbol: "checkmark.circle.fill", tint: PH.green)
+                    statChip("累计已取", value: "\(summary.picked)", symbol: "archivebox.fill", tint: accent)
                 }
 
                 if showTaobaoIdentity || showCainiaoIdentity || showPddIdentity || showJDIdentity {
@@ -444,6 +431,26 @@ struct PickupHome: View {
             } message: {
                 Text(refreshNotice ?? "")
             }
+    }
+
+    private func pickupSummary() -> (pending: [Parcel], picked: Int, monthPicked: Int) {
+        let month = Calendar.current.dateInterval(of: .month, for: Date())
+        var pending: [Parcel] = []
+        var picked = 0, monthPicked = 0
+        for parcel in store.snapshot.parcels where parcel.type == "delivery" {
+            switch parcel.lifecycle {
+            case .pending: pending.append(parcel)
+            case .picked:
+                picked += 1
+                if let time = parcel.pickedAt, let month {
+                    let date = Date(timeIntervalSince1970: time / 1000)
+                    if date >= month.start && date < month.end { monthPicked += 1 }
+                }
+            default: break
+            }
+        }
+        pending.sort { ($0.arrivedAt ?? $0.createdAt) > ($1.arrivedAt ?? $1.createdAt) }
+        return (pending, picked, monthPicked)
     }
 
     private func statChip(_ label: String, value: String, symbol: String, tint: Color) -> some View {
@@ -1170,81 +1177,17 @@ struct ParcelDetail: View {
 struct StatsHome: View {
     @EnvironmentObject private var store: ParcelStore
     @State private var statisticsRange = "all"
-    private var rangeStart: Date? {
-        let cal = Calendar.current
-        switch statisticsRange {
-        case "month": return cal.dateInterval(of: .month, for: Date())?.start
-        case "quarter": return cal.date(byAdding: .month, value: -3, to: Date())
-        case "year": return cal.dateInterval(of: .year, for: Date())?.start
-        default: return nil
-        }
+    private struct Request: Equatable {
+        let revision: Date
+        let range: String
+        let day: Date
     }
-    private var parcels: [Parcel] {
-        store.snapshot.parcels.filter { parcel in
-            guard parcel.type == "delivery" else { return false }
-            guard let start = rangeStart else { return true }
-            return Date(timeIntervalSince1970: parcel.createdAt / 1000) >= start
-        }
-    }
-    private var picked: [Parcel] { parcels.filter(\.isDone) }
-    private var signed: [Parcel] { parcels.filter(\.isSigned) }
-    private var pending: Int { parcels.filter(\.isPending).count }
-    private var inTransit: Int { parcels.filter(\.isTransit).count }
-    private var pickedEvents: [Parcel] {
-        store.snapshot.parcels.filter { parcel in
-            guard parcel.type == "delivery", parcel.isDone, let timestamp = parcel.pickedAt else { return false }
-            let date = Date(timeIntervalSince1970: timestamp / 1000)
-            return date <= Date() && (rangeStart.map { date >= $0 } ?? true)
-        }
-    }
-    private var monthCount: Int {
-        pickedEvents.filter {
-            guard let timestamp = $0.pickedAt else { return false }
-            return Calendar.current.isDate(
-                Date(timeIntervalSince1970: timestamp / 1000),
-                equalTo: Date(), toGranularity: .month)
-        }.count
-    }
-    private var ranking: [(String, Int)] {
-        Dictionary(grouping: pickedEvents.filter { $0.stationText != "其他驿站" || !$0.courierStationUuid.isEmpty }) { p in
-            store.snapshot.stations.first(where: { $0.id == p.courierStationUuid })?
-                .courierStationName ?? p.stationText
-        }
-            .map { ($0.key, $0.value.count) }
-            .sorted { $0.1 > $1.1 }
-            .prefix(3).map { $0 }
-    }
-    private var months: [(String, Int)] {
-        let cal = Calendar.current
-        return (0..<5).reversed().compactMap { offset -> (String, Int)? in
-            guard let d = cal.date(byAdding: .month, value: -offset, to: Date()) else { return nil }
-            let count = pickedEvents.filter {
-                guard let timestamp = $0.pickedAt else { return false }
-                return cal.isDate(Date(timeIntervalSince1970: timestamp / 1000), equalTo: d, toGranularity: .month)
-            }.count
-            return ("\(cal.component(.month, from: d))月", count)
-        }
-    }
-    // Estimate the average *clock time of arrival*, not elapsed delivery duration.
-    // Only timestamped last-mile arrival events count. "codeTime" is pickup
-    // code metadata and is not a trustworthy logistics arrival timestamp.
-    private var arrivalSamples: [Int] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        return store.snapshot.parcels.compactMap { parcel in
-            guard parcel.type == "delivery", !parcel.isOtherStatus,
-                  let date = parcel.firstStationArrival,
-                  date <= Date(), rangeStart.map({ date >= $0 }) ?? true else { return nil }
-            let parts = calendar.dateComponents([.hour, .minute], from: date)
-            guard let hour = parts.hour, let minute = parts.minute else { return nil }
-            return hour * 60 + minute
-        }
-    }
-    private var averageArrivalMinute: Int? {
-        ParcelStatistics.circularMeanMinute(arrivalSamples)
-    }
+    @State private var completed: Request?
+    @State private var report: ParcelStatistics.Report?
+    @State private var day = Calendar.current.startOfDay(for: Date())
 
     var body: some View {
+        let request = Request(revision: store.snapshot.updatedAt, range: statisticsRange, day: day)
         ScrollView {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(alignment: .firstTextBaseline) {
@@ -1264,43 +1207,72 @@ struct StatsHome: View {
                 }.pickerStyle(.segmented)
                 Text("包裹数量按录入时间；取件趋势、驿站排行和到站时间按实际事件日期。")
                     .font(.caption).foregroundStyle(.secondary)
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 9),
-                    GridItem(.flexible(), spacing: 9)
-                ], spacing: 9) {
-                    metricTile("全部包裹", value: "\(parcels.count)",
-                               symbol: "shippingbox.fill", color: accent)
-                    metricTile("已签收", value: "\(signed.count)",
-                               symbol: "checkmark.seal.fill", color: PH.green)
-                    metricTile("待取件", value: "\(pending)",
-                               symbol: "tray.and.arrow.down.fill", color: PH.orange)
-                    metricTile("运输中", value: "\(inTransit)",
-                               symbol: "truck.box.fill", color: accent)
-                    metricTile("累计已取", value: "\(picked.count)",
-                               symbol: "checkmark.circle.fill", color: PH.green)
-                    metricTile("本月已取", value: "\(monthCount)",
-                               symbol: "calendar", color: PH.orange)
+                if completed == request, let report {
+                    StatisticsPanels(report: report)
+                } else {
+                    ProgressView("正在统计…").frame(maxWidth: .infinity).padding(.vertical, 40)
                 }
-
-                Text("“已签收”来自物流状态，与本人已取件分开统计；取件趋势仅统计已取件包裹。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 3)
-
-                DashboardSection("取件趋势", subtitle: "最近 5 个月")
-                trendPanel
-
-                DashboardSection("常用驿站", subtitle: "按已取件数量")
-                rankingPanel
-
-                DashboardSection("平均到站时间", subtitle: "基于真实物流轨迹")
-                arrivalPanel
             }
             .padding(.horizontal, 18)
             .padding(.top, 15)
             .padding(.bottom, 118)
         }
         .background(PH.page)
+        .onAppear { day = Calendar.current.startOfDay(for: Date()) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            day = Calendar.current.startOfDay(for: Date())
+        }
+        .task(id: request) {
+            guard completed != request, store.snapshot.updatedAt == request.revision else { return }
+            let snapshot = store.snapshot
+            guard let value = try? await ParcelStatistics.report(
+                parcels: snapshot.parcels, stations: snapshot.stations, range: request.range
+            ), !Task.isCancelled, store.snapshot.updatedAt == request.revision,
+               statisticsRange == request.range, day == request.day else { return }
+            report = value
+            completed = request
+        }
+    }
+
+}
+
+private struct StatisticsPanels: View {
+    let report: ParcelStatistics.Report
+
+    var body: some View {
+        Group {
+            LazyVGrid(columns: [
+                GridItem(.flexible(), spacing: 9),
+                GridItem(.flexible(), spacing: 9)
+            ], spacing: 9) {
+                metricTile("全部包裹", value: "\(report.total)",
+                           symbol: "shippingbox.fill", color: accent)
+                metricTile("已签收", value: "\(report.signed)",
+                           symbol: "checkmark.seal.fill", color: PH.green)
+                metricTile("待取件", value: "\(report.pending)",
+                           symbol: "tray.and.arrow.down.fill", color: PH.orange)
+                metricTile("运输中", value: "\(report.inTransit)",
+                           symbol: "truck.box.fill", color: accent)
+                metricTile("累计已取", value: "\(report.picked)",
+                           symbol: "checkmark.circle.fill", color: PH.green)
+                metricTile("本月已取", value: "\(report.monthCount)",
+                           symbol: "calendar", color: PH.orange)
+            }
+
+            Text("“已签收”来自物流状态，与本人已取件分开统计；取件趋势仅统计已取件包裹。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 3)
+
+            DashboardSection("取件趋势", subtitle: "最近 5 个月")
+            trendPanel
+
+            DashboardSection("常用驿站", subtitle: "按已取件数量")
+            rankingPanel
+
+            DashboardSection("平均到站时间", subtitle: "基于真实物流轨迹")
+            arrivalPanel
+        }
     }
 
     private func metricTile(
@@ -1342,13 +1314,13 @@ struct StatsHome: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Text("\(months.reduce(0) { $0 + $1.1 }) 件")
+                Text("\(report.months.reduce(0) { $0 + $1.1 }) 件")
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(accent)
             }
-            let ceiling = max(1, months.map { $0.1 }.max() ?? 0)
+            let ceiling = max(1, report.months.map { $0.1 }.max() ?? 0)
             HStack(alignment: .bottom, spacing: 14) {
-                ForEach(Array(months.enumerated()), id: \.offset) { _, month in
+                ForEach(Array(report.months.enumerated()), id: \.offset) { _, month in
                     VStack(spacing: 6) {
                         Text("\(month.1)")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -1379,14 +1351,14 @@ struct StatsHome: View {
 
     private var rankingPanel: some View {
         VStack(spacing: 12) {
-            if ranking.isEmpty {
+            if report.ranking.isEmpty {
                 DashboardEmpty(
                     title: "还没有驿站排行",
                     subtitle: "实际取件后才会计入排行；物流签收不等于本人已取",
                     symbol: "mappin.and.ellipse"
                 )
             } else {
-                ForEach(Array(ranking.enumerated()), id: \.offset) { rank, item in
+                ForEach(Array(report.ranking.enumerated()), id: \.offset) { rank, item in
                     HStack(spacing: 12) {
                         Text("\(rank + 1)")
                             .font(.system(size: 16, weight: .bold, design: .rounded))
@@ -1402,7 +1374,7 @@ struct StatsHome: View {
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                     }
-                    if rank != ranking.count - 1 { Divider().opacity(0.5) }
+                    if rank != report.ranking.count - 1 { Divider().opacity(0.5) }
                 }
             }
         }
@@ -1411,24 +1383,22 @@ struct StatsHome: View {
         .background(PH.card, in: RoundedRectangle(cornerRadius: 24))
     }
 
-    private func durationLabel(_ values: [TimeInterval]) -> String {
-        guard !values.isEmpty else { return "暂无有效记录" }
-        return String(format: "%.1f 小时（%d 件）", values.reduce(0, +) / Double(values.count) / 3600, values.count)
+    private func durationLabel(_ values: ParcelStatistics.DurationSummary) -> String {
+        guard values.count > 0 else { return "暂无有效记录" }
+        return String(format: "%.1f 小时（%d 件）", values.seconds / Double(values.count) / 3600, values.count)
     }
 
     private var arrivalPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            let shipping = parcels.compactMap(\.shippingDuration)
-            let pickup = pickedEvents.compactMap(\.pickupDuration)
-            LabeledContent("平均运输耗时", value: durationLabel(shipping))
-            LabeledContent("平均取件耗时", value: durationLabel(pickup))
-            if let minutes = averageArrivalMinute {
+            LabeledContent("平均运输耗时", value: durationLabel(report.shipping))
+            LabeledContent("平均取件耗时", value: durationLabel(report.pickup))
+            if let minutes = report.averageArrivalMinute {
                 HStack(alignment: .firstTextBaseline) {
                     Text(String(format: "%02d:%02d", minutes / 60, minutes % 60))
                         .font(.system(size: 32, weight: .bold, design: .rounded))
                         .monospacedDigit()
                     Spacer()
-                    Text("\(arrivalSamples.count) 件有效记录")
+                    Text("\(report.arrivalCount) 件有效记录")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
