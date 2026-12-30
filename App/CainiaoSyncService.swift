@@ -167,6 +167,7 @@ import CryptoKit
                     parcel.code = SyncJSON.pickup(SyncJSON.first(feature, ["stationOrderPickUpCode", "station_order_pick_up_code"]))
                 }
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
+                parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
                 if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
                     parcel.latest = "已取消"
                     out.append(parcel)
@@ -182,7 +183,6 @@ import CryptoKit
                 let atStation = !SyncJSON.first(station, ["stationId", "station_id"]).isEmpty
                 parcel.summaryStatus = ShipmentImport.cainiaoState(raw: raw, label: status, station: atStation,
                                                                   signed: signed) ?? cainiaoStatus(pkg)
-                parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
                     ?? arrival ?? signed
                 parcel.latest = raw == "AGENT_SIGN" && parcel.summaryStatus == .signed ? "已签收" : (cainiaoStatusLabel(status) ?? status)
                 // A code can survive delivery or be allocated before arrival.

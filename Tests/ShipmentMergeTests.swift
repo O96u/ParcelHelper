@@ -137,6 +137,22 @@ enum ParcelRunLog {
         cn.tracks = []
         Sync.merge([cn])
         precondition(store.snapshot.parcels.isEmpty)
+        var active = cn
+        active.latest = "运输中"
+        active.tracks = [TrackNode(time: now, text: "运输中")]
+        Sync.merge([cn, active])
+        precondition(store.snapshot.parcels.isEmpty)
+        Sync.merge([active, cn])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        Sync.merge([active])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        store.snapshot = Snapshot()
+        Sync.merge([active])
+        var staleCancellation = cn
+        staleCancellation.providerEvent = Date(timeIntervalSince1970: Double(now)! - 3600)
+        Sync.merge([staleCancellation])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        store.snapshot = Snapshot()
         precondition(!ShipmentImport.cancelledWaybill("退货申请已取消"))
         precondition(!ShipmentImport.reverseShipment("七天无理由退货"))
         precondition(!ShipmentImport.reverseShipment("退货已取消"))

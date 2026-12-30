@@ -48,6 +48,7 @@ enum ShipmentImport {
         if ["RETURN", "RETURNING", "RETURNED", "RETURN_SHIPPING", "REVERSE",
             "退货", "退件", "退货中", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
         if ["退货申请已取消", "退货已取消", "取消退货", "退货物流已取消", "退货取消"].contains(where: value.contains) { return false }
+        if ["如需退货", "若需退货", "退货物流保障", "退货运费险", "申请退货", "退货须知"].contains(where: value.contains) { return false }
         return Parcel.isReturn(value) || ["退货物流", "退货运单", "退货快递", "退货包裹", "退货寄件",
             "退货运输中", "退货已发出", "退货已寄出", "退货已签收", "退货成功", "退回卖家",
             "寄回商家", "寄回卖家", "逆向物流", "商家已签收退货"].contains(where: value.contains)

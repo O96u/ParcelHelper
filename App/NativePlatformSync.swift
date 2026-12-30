@@ -494,6 +494,8 @@ enum SyncJSON {
         let store = ParcelStore.shared
         var changed = 0
         var newArrivalNotifications = 0
+        // A later duplicate from the same batch must not recreate a rejected waybill.
+        var excludedWaybills = Set<String>()
         var notificationChanges: [(Parcel?, Parcel)] = []
         var pendingWrites: [Parcel] = []
         guard !rows.isEmpty else { return 0 }
@@ -557,6 +559,7 @@ enum SyncJSON {
                 }
             }
             let normalizedMail = SyncJSON.isMail(mail) ? mail : ""
+            if excludedWaybills.contains(normalizedMail) { continue }
             let byMail = normalizedMail.isEmpty ? nil : mailIndex[normalizedMail].map { working[$0] }
             let byOrder = byMail != nil || orderKey.isEmpty ? nil : working.first {
                 $0.allOrderIDs.contains(orderKey) &&
@@ -578,6 +581,14 @@ enum SyncJSON {
             } : nil
             let previous = byMail ?? byOrder ?? priorStation ?? byCode
             if let closure {
+                if cancelled || reverse {
+                    // Compare real event times, never the local refresh time.
+                    if let existing = byMail ?? byOrder ?? priorStation,
+                       let known = TrackMerge.latest(existing.trackNodes).flatMap({ TrackMerge.date($0.time) }),
+                       let incoming = row.providerEvent ?? newestNode.flatMap({ TrackMerge.date($0.time) }),
+                       incoming < known { continue }
+                    if !normalizedMail.isEmpty { excludedWaybills.insert(normalizedMail) }
+                }
                 // Pickup codes are reused. Never close a parcel solely on a code match.
                 if var existing = byMail ?? byOrder ?? priorStation, !existing.isDone, !existing.isSigned, existing.closed != closure {
                     existing.closed = closure
@@ -591,6 +602,8 @@ enum SyncJSON {
                 }
                 continue
             }
+            // A stale active snapshot should not restore a pickup alert for a closed parcel.
+            if let reason = previous?.closed, !reason.isEmpty { continue }
             // Do not create records from completed historical orders.
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
