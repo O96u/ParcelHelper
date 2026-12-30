@@ -161,11 +161,8 @@ import CryptoKit
                 }
                 parcel.title = SyncJSON.first(feature, ["recommendPackageTitle", "recommend_package_title"])
                 if parcel.title.isEmpty { parcel.title = SyncJSON.first(firstItem, ["itemTitle", "item_title"]) }
-                parcel.station = SyncJSON.first(station, ["pointName", "point_name", "stationName", "name"])
-                parcel.code = SyncJSON.pickup(SyncJSON.first(station, ["authCode", "auth_code", "showPickupCode", "pickUpCode", "pickupCode"]))
-                if parcel.code.isEmpty {
-                    parcel.code = SyncJSON.pickup(SyncJSON.first(feature, ["stationOrderPickUpCode", "station_order_pick_up_code"]))
-                }
+                parcel.station = SyncJSON.first(station, ["pointName", "point_name", "stationName", "station_name", "name"])
+                parcel.code = SyncJSON.cainiaoPickup(station: station, feature: feature)
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
                 parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
                 if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
@@ -174,7 +171,7 @@ import CryptoKit
                     continue
                 }
                 if ["REJECT", "RETURN", "LOST"].contains(raw) { continue }
-                let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "packageStatusDesc", "statusDesc",
+                let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "logistics_status_desc", "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                                                    "lastLogisticDetail", "last_logistic_detail"])
                 let status = label.isEmpty ? raw : label
                 let signed = TrackMerge.date(SyncJSON.first(pkg, ["signedDate", "signed_date", "signTime"]))
@@ -183,10 +180,10 @@ import CryptoKit
                 let atStation = !SyncJSON.first(station, ["stationId", "station_id"]).isEmpty
                 parcel.summaryStatus = ShipmentImport.cainiaoState(raw: raw, label: status, station: atStation,
                                                                   signed: signed) ?? cainiaoStatus(pkg)
-                    ?? arrival ?? signed
+                parcel.providerEvent = parcel.providerEvent ?? arrival ?? signed
                 parcel.latest = raw == "AGENT_SIGN" && parcel.summaryStatus == .signed ? "已签收" : (cainiaoStatusLabel(status) ?? status)
                 // A code can survive delivery or be allocated before arrival.
-                if parcel.summaryStatus == nil && !parcel.code.isEmpty && (atStation || raw.isEmpty) {
+                if parcel.summaryStatus == nil && ((atStation && (arrival != nil || !parcel.code.isEmpty)) || (raw.isEmpty && !parcel.code.isEmpty)) {
                     parcel.summaryStatus = .pending
                 }
                 parcel.arrived = parcel.summaryStatus == .pending

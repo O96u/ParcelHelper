@@ -74,6 +74,17 @@ enum SyncJSON {
         return (8...40).contains(s.count) &&
                s.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
     }
+    static func cainiaoPickup(station: [String: Any], feature: [String: Any]) -> String {
+        for key in ["authCode", "auth_code", "showPickupCode", "show_pickup_code", "pickUpCode", "pickupCode"] {
+            let code = pickup(str(station[key]))
+            if !code.isEmpty { return code }
+        }
+        for key in ["stationOrderPickUpCode", "station_order_pick_up_code"] {
+            let code = pickup(str(feature[key]))
+            if !code.isEmpty { return code }
+        }
+        return ""
+    }
     static func pickup(_ raw: String) -> String {
         let t = raw.replacingOccurrences(of: "取件码", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -542,7 +553,8 @@ enum SyncJSON {
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
             let wasArrived = row.arrived || (!code.isEmpty && codeKey(code) != codeKey(mail)) || kind == "arrived" || trackingStatus == .pending
             let signals = [row.latest, newestTrack, row.orderStatus]
-            let cancelled = row.source == "cainiao" && signals.contains(where: ShipmentImport.cancelledWaybill)
+            let cancelled = (row.source == "cainiao" || row.source == "pdd") &&
+                signals.contains(where: ShipmentImport.cancelledWaybill)
             let reverse = row.source == "pdd" && (row.summaryStatus == .returned ||
                 newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment))
             let closure: String?
@@ -551,9 +563,7 @@ enum SyncJSON {
             else {
                 closure = ["已取消", "退款成功", "已关闭", "退货成功"].first { marker in
                     [row.latest, row.orderStatus].contains { text in
-                        if marker == "已取消" && (row.source == "cainiao" || row.source == "pdd") {
-                            return ShipmentImport.cancelledWaybill(text)
-                        }
+                        if marker == "已取消" && (row.source == "cainiao" || row.source == "pdd") { return false }
                         return text.contains(marker)
                     }
                 }

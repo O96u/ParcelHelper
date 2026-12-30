@@ -45,6 +45,9 @@ enum ParcelRunLog {
 @main struct ShipmentMergeTests {
     @MainActor static func main() async throws {
         typealias Sync = NativeParcelSync
+        precondition(SyncJSON.cainiaoPickup(station: ["authCode": "need_sms", "show_pickup_code": "12-34"], feature: [:]) == "12-34")
+        precondition(SyncJSON.cainiaoPickup(station: ["authCode": "0"], feature: ["stationOrderPickUpCode": "false", "station_order_pick_up_code": "56-78"]) == "56-78")
+        precondition(SyncJSON.cainiaoPickup(station: ["auth_code": "-1"], feature: [:]).isEmpty)
         let store = ParcelStore.shared
         let now = String(Int(Date().timeIntervalSince1970))
         let mail = "SF123456789"
@@ -136,6 +139,12 @@ enum ParcelRunLog {
         cn.latest = "CANCELLED"
         cn.tracks = []
         Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        var cancelledOrder = cn
+        cancelledOrder.source = "pdd"
+        cancelledOrder.accountID = "buyer"
+        cancelledOrder.orderID = "261229-123456"
+        Sync.merge([cancelledOrder])
         precondition(store.snapshot.parcels.isEmpty)
         var active = cn
         active.latest = "运输中"

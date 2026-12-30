@@ -37,6 +37,12 @@ const grouped = await read(list, {rawData:{orders:[{type:2,orders:[
   {orderSn:'261229-123457',orderStatusPrompt:'运输中',orderGoods:[{goodsName:'鼠标'}]}
 ]}]}});
 assert.deepEqual(grouped.orders.map(o=>[o.title,o.status]),[['方便面','待收货'],['鼠标','运输中']]);
+const corrected = await read(list,{rawData:{orders:[
+  {order_sn:'261229-123456',tracking_number:'--',order_status_prompt:'已取消'},
+  {order_sn:'261229-123456',tracking_number:' SF123456789 '}
+]}});
+assert.equal(corrected.orders[0].trackingNumber,'SF123456789');
+assert.equal(corrected.orders[0].status,'已取消');
 const nested = await read(detail,{rawData:{store:{}},__INITIAL_STATE__:{page:{
   other:{orderSn:'261229-123457',shipping:{trackingNumber:'WRONG123456'}},
   current:{orderSn:'261229-123456',shipping:{trackingNumber:'ST123456789',traces:[{timestamp:1798500000,info:'运输中'}]}}
