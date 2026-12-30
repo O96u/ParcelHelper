@@ -294,6 +294,19 @@ enum ParcelRunLog {
         lost.tracks = []
         Sync.merge([active, lost, active])
         precondition(store.snapshot.parcels.first?.closed == "已丢失")
+        store.snapshot = Snapshot()
+        Sync.merge([noCode])
+        Sync.item = ["order_sn":"order2","pick_code":"取件码：1-23-789"]
+        Sync.response = [:]
+        let hints = try await Sync.pddPackages(accountID: "buyer")
+        precondition(hints.first?.mailNo == mail && hints.first?.code == "1-23-789")
+        Sync.merge(hints)
+        precondition(store.snapshot.parcels.count == 1 && store.snapshot.parcels.first?.displayCode == "1-23-789")
+        var sibling = noCode
+        sibling.mailNo = "SF987654321"
+        Sync.merge([sibling])
+        let ambiguous = try await Sync.pddPackages(accountID: "buyer")
+        precondition(!ambiguous.contains { !$0.code.isEmpty })
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

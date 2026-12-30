@@ -62,6 +62,7 @@ struct ShopOrderReader: UIViewRepresentable {
         let rows: [Shipment]
         let error: String?
         let cursor: Int
+        let diagnostic: String?
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
@@ -99,6 +100,11 @@ struct ShopOrderReader: UIViewRepresentable {
             Task { @MainActor in
                 let cookies = await WebCookieRequest.mtopCookies(for: url, accountID: reader.accountID)
                 guard current else { replyHandler(nil, "cancelled"); return }
+                if input["retryLogin"] == "yes" && cookies.isEmpty {
+                    ParcelRunLog.record("抖音", "商城未认可网页登录，目标域无可用会话", level: "警告")
+                    replyHandler(["status": 401, "raw": ""], nil)
+                    return
+                }
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
                 request.httpShouldHandleCookies = false
                 request.setValue(listing ? "https://www.douyin.com/" : "https://haohuo.jinritemai.com/", forHTTPHeaderField: "Referer")
@@ -123,6 +129,9 @@ struct ShopOrderReader: UIViewRepresentable {
         private func end(_ rows: [NativeSyncParcel], _ error: String?) {
             guard !finished else { return }
             finished = true
+            if reader.platform == "douyin", let error {
+                ParcelRunLog.record("抖音", error, level: "警告")
+            }
             reader.completion(rows, error)
         }
 
@@ -150,6 +159,9 @@ struct ShopOrderReader: UIViewRepresentable {
                       let output = try? JSONDecoder().decode(Output.self, from: Data(text.utf8)) else {
                     self.end([], "商城订单读取失败，请检查登录状态或稍后重试")
                     return
+                }
+                if platform == "douyin", let diagnostic = output.diagnostic {
+                    ParcelRunLog.record("抖音", String(diagnostic.prefix(150)))
                 }
                 let parcels = output.rows.compactMap { row -> NativeSyncParcel? in
                     guard SyncJSON.isMail(row.mail), row.mail != row.id else { return nil }
@@ -182,37 +194,58 @@ struct ShopOrderReader: UIViewRepresentable {
     const mi = platform === 'mistore';
     const rows = [], orders = new Map(), seen = new Set();
     let cursor = start, error = null;
-    const output = () => JSON.stringify({rows, cursor, error});
+    let webCount=0,nativeCount=0,stage='页面校验',reason='正常';
+    const output = () => JSON.stringify({rows, cursor, error,diagnostic:platform==='douyin'?
+      stage+'，网页请求 '+webCount+' 次，原生请求 '+nativeCount+' 次，识别订单 '+orders.size+' 笔，有效运单 '+rows.length+' 件，'+reason:undefined});
     const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
     const list = x => Array.isArray(x) ? x : [];
     const valid = (s,id) => /^[A-Za-z0-9-]{8,40}$/.test(s) && /[0-9]/.test(s) && s !== id && !/^1[3-9][0-9]{9}$/.test(s);
     const stop = platform==='douyin'?'抖音商城会话未获确认，请在账号页重新登录或完成安全验证':'请在账号页重新登录或完成商城安全验证';
     const unavailable = hw ? '华为商城未返回可读取的订单，请稍后重试' : mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
     if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
-      return JSON.stringify({rows, cursor, error:stop});
+      {reason="页面来源或登录验证未通过";error=stop;return output()}
     if (/安全验证|滑块验证|访问过于频繁|请先登录/.test((document.body?.innerText||'').slice(0,1500)))
-      return JSON.stringify({rows, cursor, error:stop});
+      {reason="页面来源或登录验证未通过";error=stop;return output()}
 
     async function request(url, options={}) {
       const controller = new AbortController(), timer = setTimeout(()=>controller.abort(), 8000);
       try {
-        let response;
         const transport=platform==='douyin'&&window.webkit?.messageHandlers?.shopRead;
-        try {
-          response=await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
-        } catch(e) {
-          if(!transport||controller.signal.aborted)throw e;
-          const r=await transport.postMessage({url,body:options.body||''});
-          response={ok:r.status===200,status:r.status,text:async()=>r.raw};
+        if(platform==='douyin')stage=url.includes('orderListQuery')?'商城列表':url.includes('ajaxindex')?'物流详情':'备用列表';
+        let retryLogin=false;
+        for(let attempt=0;attempt<2;attempt++){
+          try{
+            let response;
+            if(attempt===0){
+              webCount++;
+              response=await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
+            }else{
+              nativeCount++;
+              const r=await transport.postMessage({url,body:options.body||'',retryLogin:retryLogin?'yes':'no'});
+              response={ok:r.status===200,status:r.status,text:async()=>r.raw};
+            }
+            if(response.status===403||response.status===429){reason='访问受限';throw stop}
+            if(response.status===401){retryLogin=true;reason='未获登录授权';throw unavailable}
+            if(!response.ok){reason='HTTP 请求失败';throw unavailable}
+            const raw=await response.text();
+            if(/^\s*</.test(raw)&&/安全验证|验证码|人机验证|滑块验证/.test(raw)){reason='需要验证';throw stop}
+            const data=JSON.parse(raw.replace(/("(?:order_id|shop_order_id|trackingno|express_sn|orderCode|logisticsRefId|logisticsNumbers)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
+            const code=String(data.status_code??data.code??data.st??'0');
+            const msg=data.msg||data.status_msg||data.message||'';
+            if(code==='403'||code==='429'||/安全验证|验证码|人机验证|访问频繁|滑块验证/.test(msg)){reason='需要验证';throw stop}
+            if(/^(250000002|10001010A|401)$/.test(code)||/未登录|请.*登录/.test(msg)){
+              retryLogin=true;reason='订单接口未认可登录';throw unavailable;
+            }
+            if(!hw&&code!=='0'){reason='接口业务异常';throw unavailable}
+            if(platform==='douyin'&&!Object.keys(data).some(key=>!['code','st','status_code','status_msg','msg','message'].includes(key)&&data[key]!=null)){reason='响应缺少订单数据';throw unavailable}
+            reason=attempt?'原生查询成功':'网页查询成功';
+            return data;
+          }catch(e){
+            if(e===stop)throw stop;
+            if(e!==unavailable)reason=e instanceof SyntaxError?'响应格式异常':'网络请求失败';
+            if(attempt||!transport||controller.signal.aborted)throw retryLogin?stop:unavailable;
+          }
         }
-        if (response.status===401 || response.status===403) throw stop;
-        if (!response.ok) throw unavailable;
-        // Preserve order IDs beyond JavaScript's safe integer range.
-        const data = JSON.parse((await response.text()).replace(/("(?:order_id|shop_order_id|trackingno|express_sn|orderCode|logisticsRefId|logisticsNumbers)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
-        const code = String(data.status_code ?? data.code ?? data.st ?? '0');
-        if (/^(250000002|10001010A|401|403)$/.test(code) || /安全验证|未登录|请.*登录/.test(data.msg||data.status_msg||'')) throw stop;
-        if(!hw&&code!=='0') throw unavailable;
-        return data;
       } finally {clearTimeout(timer)}
     }
     function miRequest(path, fields) {
@@ -439,7 +472,7 @@ struct ShopOrderReader: UIViewRepresentable {
     }
     try {
       try{await (hw?hwOrders():mi?miOrders():douyinOrders())}
-      catch(e){if(e===stop||!orders.size)throw e;error='后续订单页未能读取'}
+      catch(e){if(!orders.size||e===stop&&platform!=='douyin')throw e;error=e===stop?stop:'后续订单页未能读取'}
       const active=[...orders.values()].filter(o=>!o.closed&&o.status&&!/取消|关闭|已退款|退款成功|待付|未支付|待发货|等待发货|自提/.test(o.status));
       const done=o=>/已签收|已收货|交易成功|已完成/.test(o.status);
       active.sort((a,b)=>Number(done(a))-Number(done(b)));
@@ -449,11 +482,15 @@ struct ShopOrderReader: UIViewRepresentable {
       const n=active.length;
       for(let i=0;i<Math.min(n,6);i++){
         const order=active[(start+i)%n];
+        if(error===stop){
+          if(platform==='douyin'&&valid(order.mail||'',order.id))emit(order,order.mail,order.company,[]);
+          continue;
+        }
         try{await details(order)}
         catch(e){if(e===stop)throw e;error='部分物流详情未能读取'}
         cursor=(start+i+1)%n;
       }
-      if(n&&!rows.length)error='已发现订单，但未读取到有效运单号';
+      if(error!==stop&&n&&!rows.length)error='已发现订单，但未读取到有效运单号';
       if(!mi&&!hw&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
     }catch(e){error=e===stop?stop:unavailable}
     return output();

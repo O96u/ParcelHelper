@@ -111,15 +111,22 @@ import WebKit
                                      body: ["entry_source": "9", "dynamic_qrcode": false,
                                             "install_token": "", "dp_source": "", "redirect_app": false], accountID: accountID)
         let root = SyncJSON.dict(json["result"])
-        let groups = SyncJSON.list(root["combine_list"] ?? json["combine_list"] ?? SyncJSON.dict(json["data"])["combine_list"])
+        let data = SyncJSON.dict(json["data"])
+        let inner = SyncJSON.dict(data["result"])
+        let groups = [root, data, inner, json].lazy.map {
+            SyncJSON.list($0["combine_list"] ?? $0["combineList"])
+        }.first(where: { !$0.isEmpty }) ?? []
         var output: [NativeSyncParcel] = []
         let cursorKey = "native.pdd.stationCursor." + accountID
         func activeItems(_ group: [String: Any]) -> [[String: Any]] {
-            let combined = SyncJSON.list(group["combine_track_list"])
+            let combined = SyncJSON.list(group["combine_track_list"] ?? group["combineTrackList"])
             let rows = combined.isEmpty ? SyncJSON.list(group["list"]) : combined
             return rows.filter { !["1", "2"].contains(SyncJSON.first($0, ["pickup_status", "pickupStatus"])) }
         }
-        let count = groups.reduce(0) { $0 + activeItems($1).count }
+        let candidates = groups.flatMap(activeItems)
+        let count = candidates.count
+        let byOrder = Dictionary(grouping: candidates) { SyncJSON.first($0, ["order_sn", "orderSn"]) }
+        let existing = ParcelStore.shared.snapshot.parcels
         let start = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(count, 1)
         for group in groups {
             let station = SyncJSON.first(group, ["station_name", "company_name"])
@@ -184,6 +191,17 @@ import WebKit
                         }
                     }
                 }
+                if p.mailNo.isEmpty, p.arrived, p.orderStatus.isEmpty, !order.isEmpty {
+                    guard byOrder[order]?.count == 1 else { continue }
+                    let matches = existing.filter { $0.pddOrder(for: accountID) == order }
+                    if matches.count == 1, let parcel = matches.first, parcel.isPending,
+                       let number = parcel.mailNo, SyncJSON.isMail(number) {
+                        p.mailNo = Parcel.waybill(number)
+                    } else if !matches.isEmpty {
+                        ParcelRunLog.record("拼多多", "驿站码缺少运单且订单不能唯一关联，跳过", level: "警告")
+                        continue
+                    }
+                }
                 if p.arrived {
                     let node = TrackMerge.latest(p.tracks)
                     let text = node?.text ?? p.latest
@@ -198,6 +216,8 @@ import WebKit
                 output.append(p)
             }
         }
+        let coded = output.filter { !$0.code.isEmpty }.count
+        ParcelRunLog.record("拼多多", "原生驿站列表 \(count) 件，有码 \(coded) 件")
         if count > 12 { UserDefaults.standard.set((start + 12) % count, forKey: cursorKey) }
         // Collected parcels may drop out of the station list. Recheck their
         // waybills through the same authorized account and keep the work bounded.

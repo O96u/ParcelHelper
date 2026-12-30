@@ -77,6 +77,24 @@ assert.equal(pages[1].ex_params.yata_session_id,'session');
 assert.equal(pages[1].ex_params.order_list_params.is_first_enter,false);
 result=await run('douyin',url=>url.includes('tab=all')?{data:[{order_id:id,status:'待收货',trackingno:'ST123456789'}]}:{data:[]});
 assert.equal(result.rows[0].mail,'ST123456789');
+let recovery=0;
+result=await run('douyin',()=>({status_code:250000002}),0,undefined,'',async msg=>{
+  assert.equal(msg.retryLogin,'yes');
+  recovery++;
+  return {status:200,raw:JSON.stringify({data:[{order_id:id,status:'运输中',trackingno:'ST123456789'}]})};
+});
+assert.ok(recovery>=3);
+assert.equal(result.rows[0].mail,'ST123456789');
+assert.doesNotMatch(result.diagnostic,/ST123456789|1234567890123456789/);
+let blockedCalls=0;
+result=await run('douyin',()=>({status_code:403,msg:'安全验证'}),0,undefined,'',async()=>{blockedCalls++});
+assert.equal(blockedCalls,0);
+assert.match(result.diagnostic,/需要验证/);
+result=await run('douyin',()=>({status_code:250000002}),0,undefined,'',async()=>({status:401,raw:''}));
+assert.match(result.error,/登录/);
+assert.match(result.diagnostic,/未获登录授权/);
+result=await run('douyin',()=>({status_code:0,data:null}),0,undefined,'',async()=>({status:200,raw:'{"data":null}'}));
+assert.match(result.diagnostic,/缺少订单数据/);
 let bridgeCalls=0;
 result=await run('douyin',()=>{throw Error('network')},0,undefined,'',async msg=>{
   bridgeCalls++;

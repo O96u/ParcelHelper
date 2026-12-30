@@ -15,6 +15,27 @@ async function read(name, window = {}, innerText = '', pathname = '/orders.html'
   return JSON.parse(await vm.runInNewContext('(async()=>{'+api+script+'})()',context));
 }
 const cabinetScript=source.split('static let script = #"""')[1].split('"""#')[0];
+async function stationResponse(origin='https://mobile.yangkeduo.com'){
+  const location={origin,pathname:'/mdkd/package',href:origin+'/mdkd/package'};
+  const data={result:{combine_list:[{station_name:'兔喜',combine_track_list:[
+    {order_sn:'261229-123456',tracking_number:'zt123456789',pick_code:'取件码：2-34-567'},
+    {order_sn:'261229-123457',pick_code:'1-11-111',pickup_status:1},
+    {pick_code:'1-11-112',pickup_status:'2'},
+    {pick_code:'1-11-113',is_return:1},
+    {pick_code:'1-11-114',status_desc:'退货待取件'}
+  ]}]}};
+  const window={fetch:async()=>({ok:true,clone:()=>({json:async()=>data})})};
+  window.top=window;
+  vm.runInNewContext(cabinetScript,{window,location,URL});
+  await window.fetch('/proxy/api/api/express_trackbox/station/package');
+  await new Promise(resolve=>setImmediate(resolve));
+  return window.__phStationRows;
+}
+const hints=await stationResponse();
+assert.equal(hints.length,1);
+assert.equal(hints[0].code,'2-34-567');
+assert.equal(hints[0].mail,'ZT123456789');
+assert.equal(await stationResponse('https://example.org'),undefined);
 async function cabinet(mail,sn,origin='https://mobile.yangkeduo.com'){
   const location={origin,pathname:'/goods_express.html',href:origin+'/goods_express.html?order_sn=261229-123456&tracking_number=SF123456789'};
   const window={fetch:async()=>({ok:true,clone:()=>({json:async()=>({result:{code:'9-23-45',tracking_number:mail,order_sn:sn}})})})};
