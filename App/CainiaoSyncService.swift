@@ -141,7 +141,7 @@ import CryptoKit
             let entries = SyncJSON.list(body["packages"])
             for pkg in entries {
                 let mail = SyncJSON.first(pkg, ["mailNo", "mail_no"])
-                guard SyncJSON.isMail(mail), seen.insert(mail.uppercased()).inserted else { continue }
+                guard SyncJSON.isMail(mail) else { continue }
                 let station = SyncJSON.dict(pkg["packageStation"] ?? pkg["package_station"] ?? pkg["station"] ?? pkg["pkgStation"])
                 let feature = SyncJSON.dict(pkg["feature"])
                 let items = SyncJSON.list(pkg["packageItem"])
@@ -165,11 +165,14 @@ import CryptoKit
                 parcel.code = SyncJSON.cainiaoPickup(station: station, feature: feature)
                 let raw = SyncJSON.first(pkg, ["logisticsStatus", "logistics_status", "packageStatus", "status"]).uppercased()
                 parcel.providerEvent = TrackMerge.date(SyncJSON.first(pkg, ["lastLogisticTime", "last_logistic_time", "statusTime"]))
+                let firstOccurrence = seen.insert(mail.uppercased()).inserted
                 if cainiaoCancelled(pkg) || cainiaoCancelled(feature) {
+                    // A later page can carry a cancellation for an earlier active row.
                     parcel.latest = "已取消"
                     out.append(parcel)
                     continue
                 }
+                guard firstOccurrence else { continue }
                 if ["REJECT", "RETURN", "LOST"].contains(raw) { continue }
                 let label = SyncJSON.first(pkg, ["logisticsStatusDesc", "logistics_status_desc", "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
                                                    "lastLogisticDetail", "last_logistic_detail"])
@@ -229,14 +232,44 @@ import CryptoKit
             }
             UserDefaults.standard.set((cursor + attempted) % candidates.count, forKey: key)
         }
+        // Cancelled shipments can disappear from the list. Absence alone proves nothing.
+        let missing = ParcelStore.shared.snapshot.parcels.filter { parcel in
+            guard let mail = parcel.mailNo, SyncJSON.isMail(mail), !seen.contains(mail.uppercased()),
+                  parcel.isPending || parcel.isTransit else { return false }
+            let accounts = parcel.linkedAccounts ?? []
+            return accounts.contains(accountID) || (accounts.isEmpty && parcel.source == "cainiao" &&
+                accountID == ParcelAccounts.legacyID("cainiao"))
+        }.sorted { $0.uuid < $1.uuid }
+        if !missing.isEmpty {
+            let missingKey = "native.cainiao.missingCursor." + accountID
+            let start = max(0, UserDefaults.standard.integer(forKey: missingKey)) % missing.count
+            let batch = (missing.dropFirst(start) + missing.prefix(start)).prefix(2)
+            for parcel in batch {
+                try Task.checkCancellation()
+                guard let mail = parcel.mailNo, let detail = await cainiaoTrack(mail, accountID: accountID),
+                      detail.status == "已取消" || detail.summaryStatus != nil || !detail.nodes.isEmpty else { continue }
+                var row = NativeSyncParcel(source: "cainiao")
+                row.accountID = accountID
+                row.mailNo = mail
+                row.latest = detail.status
+                row.summaryStatus = detail.summaryStatus
+                row.tracks = detail.nodes
+                out.append(row)
+            }
+            try Task.checkCancellation()
+            UserDefaults.standard.set((start + batch.count) % missing.count, forKey: missingKey)
+        }
         return out
     }
 
     private static func cainiaoCancelled(_ record: [String: Any]) -> Bool {
-        let fields = ["logisticsStatus", "logistics_status", "packageStatus", "package_status",
+        if ["isCancelled", "isCanceled", "is_cancelled", "is_canceled", "waybillCancelled", "packageCanceled"]
+            .contains(where: { ["true", "1"].contains(SyncJSON.str(record[$0]).lowercased()) }) { return true }
+        let fields = ["waybillStatus", "waybillStatusDesc", "mailStatus", "mailStatusDesc",
+                      "logisticsStatus", "logistics_status", "packageStatus", "package_status",
                       "status", "latestStatus", "action", "logisticsStatusDesc", "logistics_status_desc",
                       "packageStatusDesc", "package_status_desc", "statusDesc", "status_desc",
-                      "lastLogisticDetail", "last_logistic_detail"]
+                      "standardDesc", "standerdDesc", "lastLogisticDetail", "last_logistic_detail"]
         return fields.contains { ShipmentImport.cancelledWaybill(SyncJSON.str(record[$0])) }
     }
 
@@ -275,6 +308,15 @@ import CryptoKit
             if !resultObject.isEmpty { containers.append(resultObject) }
             containers.append(payload)
             containers.append(data)
+            for container in Array(containers) {
+                for key in ["feature", "packageInfo", "waybillInfo", "logisticsInfo"] {
+                    let child = SyncJSON.dict(container[key])
+                    let number = SyncJSON.first(child, ["mailNo", "mail_no", "waybillNo"])
+                    if !child.isEmpty && (number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail)) {
+                        containers.append(child)
+                    }
+                }
+            }
             let company = containers.lazy.map {
                 SyncJSON.first($0, ["cpName", "cp_name", "companyName",
                                     "logisticsCompanyName", "cpCode"])

@@ -237,12 +237,17 @@ import WebKit
     }
 
     private static func pddReverse(_ row: [String: Any]) -> Bool {
-        let flags = ["is_return", "isReturn", "is_return_shipping", "isReturnShipping", "is_reverse", "isReverse"]
+        let flags = ["is_return_order", "isReturnOrder", "is_return_package", "isReturnPackage", "is_return", "isReturn", "is_return_shipping", "isReturnShipping", "is_reverse", "isReverse"]
         if flags.contains(where: { ["true", "1"].contains(SyncJSON.str(row[$0]).lowercased()) }) { return true }
         let fields = ["shipping_status_desc", "shippingStatusDesc", "status_desc", "statusDesc",
                       "package_status_desc", "packageStatusDesc", "status", "shipping_status",
+                      "pickupStatusDesc", "pickup_status_desc", "bizType", "biz_type", "deliveryType", "delivery_type",
                       "shipping_type", "shippingType", "package_type", "packageType", "logistics_type", "logisticsType"]
         let forecast = SyncJSON.dict(row["time_forecast"] ?? row["timeForecast"])
+        let route = SyncJSON.list(row["traces"] ?? row["traceList"] ?? row["trace_list"])
+        if route.contains(where: { event in
+            ShipmentImport.reverseShipment(SyncJSON.first(event, ["info", "description", "desc", "text", "content"]))
+        }) { return true }
         return fields.contains { ShipmentImport.reverseShipment(SyncJSON.str(row[$0])) } ||
             ["traceStatusDesc", "trace_status_desc", "orderDetailStatusDesc", "order_detail_status_desc"]
                 .contains { ShipmentImport.reverseShipment(SyncJSON.str(forecast[$0])) }

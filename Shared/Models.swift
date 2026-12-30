@@ -35,6 +35,8 @@ enum ShipmentImport {
     static func cancelledWaybill(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if value.range(of: #"^(?:WAYBILL|PACKAGE|LOGISTICS|SHIPMENT|EXPRESS|ORDER)_?CANCEL(?:ED|LED|_SUCCESS)?$"#, options: .regularExpression) != nil { return true }
+        if ["取消发货", "已取消揽收", "商家已取消发货", "物流已取消", "已取消该包裹"].contains(value) { return true }
         if ["CANCEL", "CANCELLED", "CANCELED", "ORDER_CANCEL", "ORDER_CANCELLED",
             "ORDER_CANCELED", "WAYBILL_CANCEL", "PACKAGE_CANCEL", "已取消", "已撤销", "已作废",
             "取消成功", "取消寄件", "已取消寄件", "已取消发货"].contains(value) { return true }
@@ -46,12 +48,18 @@ enum ShipmentImport {
         guard !text.isEmpty else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if ["RETURN", "RETURNING", "RETURNED", "RETURN_SHIPPING", "REVERSE",
-            "退货", "退件", "退货中", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
+            "退货", "退件", "退货中", "RETURN_PICKUP", "RETURN_TO_SELLER", "REVERSE_LOGISTICS", "退货待取件", "退货待揽收", "待寄回", "已寄回"].contains(value.uppercased()) { return true }
         if ["退货申请已取消", "退货已取消", "取消退货", "退货物流已取消", "退货取消"].contains(where: value.contains) { return false }
         if ["如需退货", "若需退货", "退货物流保障", "退货运费险", "申请退货", "退货须知"].contains(where: value.contains) { return false }
+        if ["等待快递员上门取件", "待快递员取件", "等待快递员揽收", "退货待上门取件", "退货取件中", "退货待取件", "上门取退", "退货寄回"].contains(where: value.contains) { return true }
         return Parcel.isReturn(value) || ["退货物流", "退货运单", "退货快递", "退货包裹", "退货寄件",
             "退货运输中", "退货已发出", "退货已寄出", "退货已签收", "退货成功", "退回卖家",
             "寄回商家", "寄回卖家", "逆向物流", "商家已签收退货"].contains(where: value.contains)
+    }
+
+    static func pddCompleted(_ status: String) -> Bool {
+        let label = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return finishedOrder(label) || ["已签收", "待评价", "已评价", "等待评价", "待晒单", "交易完成"].contains(label)
     }
 
     static func finishedOrder(_ status: String) -> Bool {

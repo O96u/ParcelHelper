@@ -13,6 +13,7 @@ fileprivate struct PddDetectedOrder: Codable {
     var trackingNumber: String
     var title: String
     var status: String
+    var orderTime: String? = nil
     var company: String? = nil
     var pickupCode: String? = nil
     var station: String? = nil
@@ -83,6 +84,7 @@ struct PddOrderSyncPage: View {
         p.accountID = selected
         p.orderID = order.orderSn
         p.orderStatus = order.status
+        p.orderDate = order.orderTime.flatMap { TrackMerge.date($0) }
         p.mailNo = mail
         p.title = order.title
         p.company = order.company ?? ""
@@ -269,7 +271,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 }
                 // Keep terminal rows with an exact waybill for reconciliation only.
                 let terminal = decoded.orders.filter {
-                    ShipmentImport.cancelledWaybill($0.status) || ShipmentImport.reverseShipment($0.status)
+                    ShipmentImport.pddCompleted($0.status) || ShipmentImport.cancelledWaybill($0.status) || ShipmentImport.reverseShipment($0.status)
                 }
                 let excluded = Set(terminal.map { $0.orderSn })
                 let filtered = decoded.orders.filter {
@@ -379,7 +381,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                                   !self.orders.contains(where: { $0.trackingNumber == mail }) else { continue }
                             // Each parcel must get its own route and pickup code.
                             self.orders.append(PddDetectedOrder(orderSn: sn, trackingNumber: mail,
-                                                                title: p.title, status: p.status))
+                                                                title: p.title, status: p.status, orderTime: p.orderTime))
                         }
                     } else if detail.mailNo.isEmpty || p.trackingNumber != self.orders[index].trackingNumber {
                         // Only retain the verified split number if the page showed another route.
@@ -469,12 +471,13 @@ private struct PddOrdersWebView: UIViewRepresentable {
           var login=location.pathname==='/login.html'||(/登录后查看|请登录|手机登录/.test(body)&&!/待收货|全部订单/.test(body));
           var blocked=/安全验证|访问过于频繁|滑块验证|人机验证/.test(body);
           var found={},offset="",partial=false;
-          function add(sn,track,title,status){
+          function add(sn,track,title,status,orderTime){
             sn=String(sn||'');if(!/^\d{6,}-?\d{6,}$/.test(sn))return;
             var v=found[sn]||{orderSn:sn,trackingNumber:'',title:'',status:''};
             if(track&&!v.trackingNumber&&/^[A-Za-z0-9-]{8,40}$/.test(String(track).trim()))v.trackingNumber=String(track).trim();
             if(title&&!v.title)v.title=String(title).slice(0,120);
             if(status&&!v.status)v.status=String(status).slice(0,100);
+            if(orderTime&&!v.orderTime)v.orderTime=String(orderTime).slice(0,40);
             found[sn]=v;
           }
           var raw=window.rawData||window.__INITIAL_STATE__||null;
@@ -489,7 +492,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 var goods=(v.order_goods||v.orderGoods||[])[0]||{};
                 add(sn,v.tracking_number||v.trackingNumber||v.mail_no||v.mailNo||'',
                     v.goods_name||v.goodsName||goods.goods_name||goods.goodsName||v.item_title||'',
-                    v.order_status_prompt||v.orderStatusPrompt||v.status_desc||v.statusDesc||v.orderStatusDesc||v.order_status_desc||'');
+                    v.order_status_prompt||v.orderStatusPrompt||v.status_desc||v.statusDesc||v.orderStatusDesc||v.order_status_desc||'',
+                    v.shipping_time||v.shippingTime||v.ship_time||v.shipTime||v.order_time||v.orderTime||v.create_time||v.createTime);
               }
             }
             Object.keys(v).slice(0,90).forEach(function(k){scan(v[k],d+1)});
@@ -591,10 +595,11 @@ private struct PddOrdersWebView: UIViewRepresentable {
             pickupCode:string(cabinet.code||''),
             station:string(cabinet.companyName||cabinet.address||''),
             latest:latest,
-            shippingSignals:[sh.shippingStatusDesc,sh.shipping_status_desc,sh.statusDesc,sh.status_desc,
+            shippingSignals:[sh.pickupStatusDesc,sh.pickup_status_desc,sh.bizType,sh.biz_type,sh.deliveryType,sh.delivery_type,
+              sh.shippingStatusDesc,sh.shipping_status_desc,sh.statusDesc,sh.status_desc,
               sh.shippingType,sh.shipping_type,sh.packageType,sh.package_type,sh.logisticsType,sh.logistics_type,
               forecast.traceStatusDesc,forecast.trace_status_desc,forecast.orderDetailStatusDesc,forecast.order_detail_status_desc,
-              [sh.isReturn,sh.is_return,sh.isReturnShipping,sh.is_return_shipping,sh.isReverse,sh.is_reverse]
+              [sh.isReturnOrder,sh.is_return_order,sh.isReturnPackage,sh.is_return_package,sh.isReturn,sh.is_return,sh.isReturnShipping,sh.is_return_shipping,sh.isReverse,sh.is_reverse]
                 .some(function(flag){return /^(1|true)$/i.test(string(flag))})?'RETURN':''].filter(function(x){return typeof x==='string'&&x}),
             tracks:rows
           });

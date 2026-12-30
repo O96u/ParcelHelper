@@ -179,6 +179,48 @@ enum ParcelRunLog {
         precondition(store.snapshot.parcels.first?.isPending == true)
         Sync.merge(reverseRows)
         precondition(store.snapshot.parcels.first?.closed == "退货物流")
+        // #24: a fallback label cannot create a shipment. A fresh scan beats an old order date.
+        store.snapshot = Snapshot()
+        var history = buyer
+        history.tracks = []
+        history.latest = "查看详情"
+        history.orderStatus = history.latest
+        Sync.merge([history])
+        precondition(store.snapshot.parcels.isEmpty)
+        history.orderDate = Date().addingTimeInterval(-60 * 86400)
+        history.latest = "已发货"
+        history.orderStatus = history.latest
+        Sync.merge([history])
+        precondition(store.snapshot.parcels.isEmpty)
+        history.tracks = [TrackNode(time: now, text: "运输中")]
+        Sync.merge([history])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        var done = history
+        done.tracks = []
+        done.orderStatus = "待评价"
+        done.latest = done.orderStatus
+        var split = done
+        split.mailNo = "SF9988776655"
+        Sync.merge([split])
+        precondition(store.snapshot.parcels.first?.isTransit == true)
+        Sync.merge([done, history])
+        precondition(store.snapshot.parcels.first?.closed == "订单已完成")
+        // #25: a later cancellation takes precedence over an active snapshot.
+        store.snapshot = Snapshot()
+        cn.latest = "WAYBILL_CANCELLED"
+        Sync.merge([active, cn, active])
+        precondition(store.snapshot.parcels.first?.closed == "已取消")
+        precondition(!ShipmentImport.cancelledWaybill("取消退货申请"))
+        // #26: carrier pickup and customer pickup share the same short summary.
+        store.snapshot = Snapshot()
+        Sync.item = ["tracking_number": mail, "pickupStatusDesc": "等待快递员上门取件", "status_desc": "待取件"]
+        Sync.response = [:]
+        let returns = try await Sync.pddPackages(accountID: "friend")
+        precondition(returns.first?.orderStatus == "退货物流")
+        Sync.merge(detailCode)
+        Sync.merge(returns)
+        Sync.merge(detailCode)
+        precondition(store.snapshot.parcels.first?.closed == "退货物流")
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

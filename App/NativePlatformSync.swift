@@ -41,6 +41,7 @@ struct NativeSyncParcel: Sendable {
     var tracks: [TrackNode] = []
     var arrived: Bool = false
     var providerEvent: Date? = nil
+    var orderDate: Date? = nil
     var arrivalTime: Double? = nil
     var eta: String = ""
 }
@@ -556,10 +557,13 @@ enum SyncJSON {
             let cancelled = (row.source == "cainiao" || row.source == "pdd") &&
                 signals.contains(where: ShipmentImport.cancelledWaybill)
             let reverse = row.source == "pdd" && (row.summaryStatus == .returned ||
-                newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment))
+                newestNode?.status == .returned || signals.contains(where: ShipmentImport.reverseShipment) ||
+                row.tracks.contains { ShipmentImport.reverseShipment($0.text) })
+            let completedPdd = row.source == "pdd" && ShipmentImport.pddCompleted(row.orderStatus)
             let closure: String?
             if cancelled { closure = "已取消" }
             else if reverse { closure = "退货物流" }
+            else if completedPdd && !wasArrived && row.tracks.isEmpty { closure = "订单已完成" }
             else {
                 closure = ["已取消", "退款成功", "已关闭", "退货成功"].first { marker in
                     [row.latest, row.orderStatus].contains { text in
@@ -591,6 +595,13 @@ enum SyncJSON {
             } : nil
             let previous = byMail ?? byOrder ?? priorStation ?? byCode
             if let closure {
+                // A completed purchase is not proof of station pickup or delivery of a split shipment.
+                if closure == "订单已完成" {
+                    guard let old = byMail, old.isTransit, old.allOrderIDs.contains(orderKey),
+                          old.allOrderIDs.count == 1, old.pddStations?.isEmpty != false,
+                          old.trackingAccountIDs.count <= 1,
+                          old.retainedLocally != true else { continue }
+                }
                 if cancelled || reverse {
                     // Compare real event times, never the local refresh time.
                     if let existing = byMail ?? byOrder ?? priorStation,
@@ -618,8 +629,18 @@ enum SyncJSON {
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
                 || (row.orderStatus.contains("已签收") && !wasArrived)
+            if previous == nil && row.source == "pdd" && !wasArrived {
+                let active = ["已发货", "待收货", "运输中", "派送中", "配送中", "在途", "已揽收", "已揽件"]
+                let evidence = [row.orderStatus, row.latest, newestTrack].contains { label in
+                    active.contains(where: label.contains)
+                }
+                if completedPdd || (!evidence && newestNode.flatMap({ TrackMerge.date($0.time) }) == nil) {
+                    historicalSkipped += 1
+                    continue
+                }
+            }
             if previous == nil && ShipmentImport.stale(events: [
-                newestNode.flatMap { TrackMerge.date($0.time) }, row.providerEvent,
+                newestNode.flatMap { TrackMerge.date($0.time) }, row.providerEvent, row.orderDate,
                 row.arrivalTime.map { Date(timeIntervalSince1970: $0 / 1000) }
             ]) {
                 historicalSkipped += 1
@@ -1082,5 +1103,3 @@ enum SyncJSON {
         return best
     }
 }
-
-
