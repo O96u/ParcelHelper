@@ -292,6 +292,8 @@ import Security
         ]
     }
     private static func post(_ path: String, body: [String: Any]) async throws -> [String: Any] {
+        let cooldown = ProviderCooldown("mi", ParcelAccounts.activeID(for: "mi"))
+        try cooldown.check()
         let token = KeychainData.load("token")
         let user = KeychainData.load("user")
         guard !token.isEmpty, !user.isEmpty else {
@@ -320,6 +322,7 @@ import Security
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("serviceToken=\(token); cUserId=\(user)", forHTTPHeaderField: "Cookie")
         let (responseData, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse { try cooldown.checkHTTP(http.statusCode) }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw NativeSyncError.unavailable("小米接口请求失败")
         }
@@ -414,7 +417,7 @@ import Security
         return []
     }
 
-    static func packages() async throws -> [NativeSyncParcel] {
+    static func packages(manual: Bool = false) async throws -> [NativeSyncParcel] {
         let numbers = phones
         let session = KeychainData.load("token")
         let body: [String: Any] = ["info": ["limit": 29, "phones": numbers,
@@ -435,9 +438,13 @@ import Security
             throw NativeSyncError.badResponse("小米快递未返回可识别的运单号")
         }
         let cursorKey = "native.mi.detailCursor"
-        let count = max(1, valid.count)
-        let start = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % count
-        let limit = min(valid.count, 5)
+        let round = UserDefaults.standard.integer(forKey: cursorKey)
+        let targets = Set(SyncBatch.select(Array(valid.indices), limit: manual ? 12 : 5, round: round) { index in
+            let row = valid[index]
+            let state = first(row, ["stateDesc", "statusDesc"])
+            if Parcel.isStationArrival(state) || !SyncJSON.pickup(first(row, ["pickupCode", "code"])).isEmpty { return 0 }
+            return Parcel.trackingStatus(state) == .signed ? 2 : 1
+        })
         var shipments: [NativeSyncParcel] = []
         for (index, row) in valid.enumerated() {
             try Task.checkCancellation()
@@ -450,8 +457,7 @@ import Security
             parcel.station = first(row, ["stationName", "address"])
             parcel.latest = first(row, ["stateDesc", "statusDesc"])
             parcel.arrived = !parcel.code.isEmpty
-            let distance = (index + count - start) % count
-            if distance < limit {
+            if targets.contains(index) {
                 guard session == KeychainData.load("token"), numbers == phones else { throw CancellationError() }
                 let rawPath = first(row, ["detailPath"])
                 let path = rawPath.hasPrefix("/cpa/express/") ? rawPath : "/cpa/express/v2/query"
@@ -475,7 +481,7 @@ import Security
         }
         try Task.checkCancellation()
         guard session == KeychainData.load("token"), numbers == phones else { throw CancellationError() }
-        UserDefaults.standard.set((start + limit) % count, forKey: cursorKey)
+        UserDefaults.standard.set(SyncBatch.next(round), forKey: cursorKey)
         return shipments
     }
 }

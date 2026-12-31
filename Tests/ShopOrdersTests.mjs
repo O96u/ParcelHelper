@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const source=fs.readFileSync('App/ShopOrderReader.swift','utf8');
 const js=source.split('static let script = #"""')[1].split('"""#')[0];
-async function run(platform, reply, start=0, origin, body='', bridge=null,nativeFirst=false) {
+async function run(platform, reply, start=0, origin, body='', bridge=null,nativeFirst=false,settings={}) {
   const window={}; window.top=window;
   if(bridge)window.webkit={messageHandlers:{shopRead:{postMessage:bridge}}};
-  const calls=[];
-  const context={window,platform,start,nativeFirst,document:{cookie:'CSRF-TOKEN=fixture',body:{innerText:body}},
+  const calls=[], checkpoints=[];
+  window.webkit??={messageHandlers:{}};
+  window.webkit.messageHandlers.shopProgress={postMessage:async raw=>checkpoints.push(JSON.parse(raw))};
+  const context={...settings,window,platform,start,nativeFirst,document:{cookie:'CSRF-TOKEN=fixture',body:{innerText:body}},
     location:{origin:origin??(platform==='vmall'?'https://m.vmall.com':platform==='mistore'?'https://m.mi.com':'https://www.douyin.com')},
     URLSearchParams,AbortController,setTimeout,clearTimeout,
     fetch:async (url,options)=>{
@@ -16,7 +18,7 @@ async function run(platform, reply, start=0, origin, body='', bridge=null,native
       return {ok:true,status:200,text:async()=>typeof raw==='string'?raw:JSON.stringify(raw)};
     }};
   const value=await vm.runInNewContext('(async()=>{'+js+'})()',context);
-  return {...JSON.parse(value),calls};
+  return {...JSON.parse(value),calls,checkpoints};
 }
 const orders=Array.from({length:8},(_,i)=>({order_id:String(120000+i),order_status_info:{info:'已发货'},product:[{product_name:'耳机'}]}));
 const mi=(url,opts)=>{
@@ -181,5 +183,31 @@ for(const status of [401,403,429]){
   assert.equal(attempts,1);
   assert.equal(failed.calls.length,0);
   assert.ok(failed.error);
+  if(status!==401)assert.match(failed.error,/平台限制访问/);
 }
 console.log('PASS: Douyin authorized native-first list, details, login and rate limits');
+const manualRun=(platform,reply,settings={})=>run(platform,reply,0,undefined,'',null,false,{manual:true,...settings});
+result=await manualRun('mistore',mi,{priorities:{120006:0,120007:1},completed:['120001']});
+assert.equal(result.checkpoints.length,7);
+assert.deepEqual(result.checkpoints.slice(0,2).map(group=>group[0].id),['120006','120007']);
+assert.ok(result.checkpoints.every(group=>group.length===2));
+assert.ok(!result.rows.some(row=>row.id==='120001'));
+result=await manualRun('mistore',(url,opts)=>url.endsWith('order_view')&&opts.body.get('order_id')==='120002'?
+  {code:429}:mi(url,opts));
+assert.equal(result.checkpoints.length,2);
+assert.equal(result.rows.length,4);
+assert.match(result.error,/平台限制访问/);
+assert.equal(result.cursor,2);
+const tabs=[];
+result=await manualRun('douyin',(url,opts)=>{
+  if(!url.includes('orderListQuery'))return {};
+  const body=JSON.parse(opts.body),tab=body.ex_params.order_list_params.tab;
+  tabs.push(tab);
+  const page=body.query_params?.page??1;
+  return {data:{rows:[{order_id:page===8?second:id,status:'运输中',trackingno:page===8?'SF987654321':'SF123456789'}],
+    has_more:page<8,query_params:{page:page+1},yata_session:'fixture'}};
+});
+assert.deepEqual([3,2,0].map(tab=>tabs.filter(t=>t===tab).length),[8,8,4]);
+assert.ok(result.rows.some(r=>r.id===second));
+assert.match((await manualRun('douyin',()=>({code:403,msg:'安全验证'}))).error,/完成平台安全验证/);
+console.log('PASS: manual pagination, account priorities, split checkpoints, resume and partial throttling');

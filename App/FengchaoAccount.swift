@@ -232,6 +232,8 @@ import Security
     static func packages(accountID: String? = nil) async throws -> [NativeSyncParcel] {
         guard hasSession(for: accountID) else { throw NativeSyncError.noLogin("请先完成丰巢短信授权") }
         let token = SecureStore.get("token", accountID: accountID)
+        let cooldown = ProviderCooldown("fengchao", accountID ?? ParcelAccounts.activeID(for: "fengchao"))
+        try cooldown.check()
         let (result, response) = try await call(
             "/post/mobilePick/queryWaitPick",
             parameters: [.init(name: "channelCode", value: "ANDROID_FC_APP")],
@@ -241,6 +243,7 @@ import Security
             logout(for: accountID)
             throw NativeSyncError.noLogin("丰巢登录已过期，请重新登录")
         }
+        try cooldown.checkHTTP(response.statusCode)
         guard (200..<300).contains(response.statusCode), success(result) else {
             throw NativeSyncError.unavailable("丰巢查询失败：" + field(result, "msg"))
         }

@@ -345,6 +345,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
         private var stationAttempted = false
         private let cursorKey: String
         private let checkpoint: (PddDetectedOrder) -> Void
+        private var partialList = false
         private var checkingExisting = false
         private var onlyExisting = false
         private var verified = Set<String>()
@@ -365,7 +366,12 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     SyncJSON.isMail($0.mailNo ?? "") && !self.verified.contains(Parcel.waybill($0.mailNo ?? ""))
                 }
                 let active = Parcel.prioritizedRoutes(candidates) { defaults.double(forKey: key + $0.uuid) }
-                var batch = Array(active.prefix(5))
+                let keyRound = "native.pdd.activeRound." + account
+                let round = defaults.integer(forKey: keyRound)
+                var batch = SyncBatch.select(active, limit: NativeWebAutoSync.pddLane.activeAutomatic ? 3 : 5, round: round) {
+                    $0.isPending ? 0 : 1
+                }
+                defaults.set(SyncBatch.next(round), forKey: keyRound)
                 if let missing = active.first(where: { $0.isPending && $0.displayCode.isEmpty }),
                    !batch.contains(where: { $0.uuid == missing.uuid }) {
                     batch.append(missing)
@@ -501,6 +507,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
                 self.discovered = filtered.count
                 self.onProgress("购物订单列表：识别 \(decoded.orders.count) 笔，筛选后 \(filtered.count) 笔，已发货或待收货 \(filtered.filter { $0.shipped }.count) 笔")
                 if decoded.partial {
+                    self.partialList = true
                     ParcelRunLog.record("拼多多", "后续订单页未读取完整，保留已发现的订单")
                 }
                 for order in terminal where SyncJSON.isMail(order.trackingNumber) {
@@ -527,17 +534,12 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     }
                     return
                 }
-                // Reserve space for active shipments while rotating through older orders.
-                let priority = Array(filtered.filter { $0.shipped }.prefix(8))
-                let pinned = Set(priority.map { $0.orderSn })
-                let rest = filtered.filter { !pinned.contains($0.orderSn) }
-                self.orders = priority
-                if !rest.isEmpty {
-                    let first = UserDefaults.standard.integer(forKey: self.cursorKey) % rest.count
-                    let batch = (Array(rest[first...]) + Array(rest[..<first])).prefix(min(10 - priority.count, 2))
-                    self.orders.append(contentsOf: batch)
-                    UserDefaults.standard.set((first + batch.count) % rest.count, forKey: self.cursorKey)
+                let round = UserDefaults.standard.integer(forKey: self.cursorKey)
+                let limit = NativeWebAutoSync.pddLane.activeAutomatic ? 6 : 10
+                self.orders = SyncBatch.select(filtered, limit: limit, round: round) {
+                    $0.status.contains("待取") ? 0 : ($0.shipped ? 1 : 2)
                 }
+                UserDefaults.standard.set(SyncBatch.next(round), forKey: self.cursorKey)
                 self.stage = .detail
                 self.cursor = 0
                 self.next(view)
@@ -732,7 +734,10 @@ private struct PddOrdersWebView: UIViewRepresentable {
         private func conclude(_ result: PddSyncResult) {
             guard !finished else { return }
             finished = true
-            if case .success = result, !unresolved.isEmpty {
+            if case .success = result, partialList {
+                let reason = "订单分页未完整读取，请稍后重试"
+                onResult(enriched.isEmpty ? .failure(reason) : .partial(enriched, reason))
+            } else if case .success = result, !unresolved.isEmpty {
                 let reason = "仍有 \(unresolved.count) 件已有包裹未取得有效物流，可手动重试"
                 onResult(enriched.isEmpty ? .failure(reason) : .partial(enriched, reason))
             } else if case .failure(let reason) = result, !enriched.isEmpty {

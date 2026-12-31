@@ -34,7 +34,7 @@ run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
   echo '}'
   echo 'extension NativeParcelSync {'
   sed -n '/static func codeKey/,/Native port of the exact/p; /static func lookupShipment/,/^    }/p' App/NativePlatformSync.swift
-  sed -n '/private static func cainiaoCancelled/,$p' App/CainiaoSyncService.swift
+  sed -n '/static func cainiaoPackages/,$p' App/CainiaoSyncService.swift
   echo 'extension NativeParcelSync {'
   sed -n '/static func pddPackages/,$p' App/PddSyncService.swift
 } > "$work/sync.swift"

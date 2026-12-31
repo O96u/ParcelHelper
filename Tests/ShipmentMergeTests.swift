@@ -35,9 +35,14 @@ enum ParcelRunLog {
         calls.append((accountID ?? "") + ":" + (body?["order_sn"] as? String ?? "mail"))
         return body == nil ? [:] : response
     }
+    static var pages: [[String: Any]] = []
     static var primary: [String: Any] = [:]
     static var alternate: [String: Any] = [:]
     static func mtop(_ api: String, data: [String: Any], accountID: String?) async throws -> [String: Any] {
+        if api.contains("queryPdsPackageDataList") {
+            guard !pages.isEmpty else { throw NativeSyncError.unavailable("offline") }
+            return ["data": pages.removeFirst()]
+        }
         if api.contains("packages.pid") {
             calls.append(accountID ?? "")
             return primary
@@ -55,6 +60,70 @@ enum ParcelRunLog {
         let store = ParcelStore.shared
         let now = String(Int(Date().timeIntervalSince1970))
         let mail = "SF123456789"
+        precondition(AccountQueryState.web(failure: nil, captured: false) == .verified)
+        precondition(AccountQueryState.web(failure: "网络超时", captured: false) == .unavailable)
+        precondition(AccountQueryState.web(failure: "网络超时", captured: true) == .partial)
+        precondition(AccountQueryState.web(failure: "平台限制访问", captured: true) == .limited)
+        precondition(AccountQueryState.web(failure: "需要安全验证", captured: false) == .challenge)
+        precondition(AccountQueryState.web(failure: "会话已失效", captured: false) == .expired)
+        precondition(AccountQueryState.key("pdd", "a") != AccountQueryState.key("pddStation", "a"))
+        let cooldown = ProviderCooldown("cainiao", UUID().uuidString)
+        defer { UserDefaults.standard.removeObject(forKey: cooldown.key) }
+        do {
+            try cooldown.checkHTTP(401)
+            preconditionFailure()
+        } catch NativeSyncError.noLogin { }
+        precondition(!cooldown.active)
+        for status in [403, 429] {
+            do {
+                try cooldown.checkHTTP(status)
+                preconditionFailure()
+            } catch NativeSyncError.unavailable { }
+            precondition(cooldown.active && !ProviderCooldown("pdd", UUID().uuidString).active)
+            do {
+                try cooldown.check()
+                preconditionFailure()
+            } catch NativeSyncError.unavailable { }
+        }
+        let pool = Array(0..<45)
+        var covered = Set<Int>()
+        for turn in 0..<15 {
+            let batch = SyncBatch.select(pool, limit: 6, round: turn) { $0 / 15 }
+            precondition(batch.count == 6 && Set(batch).count == 6 && batch[0] < 15)
+            precondition(batch.contains { $0 >= 30 })
+            covered.formUnion(batch)
+        }
+        precondition(covered.count == pool.count && SyncBatch.next(Int.max) == 0)
+        var warnings: [String] = []
+        Sync.pages = [[:]]
+        do {
+            _ = try await Sync.cainiaoPackages(accountID: "shop", manual: true, warnings: &warnings)
+            preconditionFailure("missing packages accepted as an empty account")
+        } catch NativeSyncError.badResponse { }
+        let packages = (0..<9).map { ["mailNo": "SF12345678" + String($0)] }
+        for manual in [false, true] {
+            Sync.pages = [["packages": packages, "totalPage": 2]]
+            warnings = []
+            Sync.calls = []
+            let rows = try await Sync.cainiaoPackages(accountID: "shop", manual: manual, warnings: &warnings)
+            precondition(rows.count == 9 && warnings.count == 2)
+            precondition(Sync.calls.count == (manual ? 9 : 4))
+        }
+        Sync.calls = []
+        var disappeared = Parcel()
+        disappeared.mailNo = mail
+        disappeared.source = "taobao"
+        disappeared.linkedAccounts = ["shop"]
+        var foreign = disappeared
+        foreign.linkedAccounts = ["other"]
+        foreign.mailNo = "SF987654321"
+        store.snapshot.parcels = [disappeared, disappeared, foreign]
+        Sync.pages = [["packages": []]]
+        warnings = []
+        _ = try await Sync.cainiaoPackages(accountID: "shop", manual: true, warnings: &warnings)
+        precondition(warnings.isEmpty && Sync.calls == ["shop"])
+        store.snapshot = Snapshot()
+        Sync.calls = []
         Sync.item = ["jump_url": "https://example.invalid/?order_sn=station1&source_type=3",
                      "tracking_number": mail.lowercased(), "pick_code": "取件码：12-34",
                      "package_alias_line1": "驿站包裹"]

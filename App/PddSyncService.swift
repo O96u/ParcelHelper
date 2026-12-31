@@ -66,6 +66,8 @@ import WebKit
             throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "pdd")
+        let cooldown = ProviderCooldown("pdd", selected)
+        try cooldown.check()
         // Pinduoduo serves its H5 on both yangkeduo.com and pinduoduo.net.
         // A newly authorized small account may only have cookies from the
         // latter. Keep cookies strictly within the selected WebKit profile.
@@ -95,8 +97,9 @@ import WebKit
         let requestBody = body.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
         let url = URL(string: "https://api.pinduoduo.com" + path)!
         let (json, _) = try await WebCookieRequest.request(url, method: body == nil ? "GET" : "POST",
-                                                          headers: headers, body: requestBody)
+                                                          headers: headers, body: requestBody, cooldown: cooldown)
         let code = SyncJSON.str(json["error_code"])
+        if code == "429" { throw cooldown.limit() }
         if code == "40001" { throw NativeSyncError.noLogin("拼多多登录已失效，请重新授权") }
         if code == "54001" { throw NativeSyncError.verify("拼多多要求安全验证，请在官方 App 中完成验证后重试") }
         if !code.isEmpty && code != "0" && code != "1000000" {
@@ -106,16 +109,19 @@ import WebKit
         return json
     }
 
-    static func pddPackages(accountID: String) async throws -> [NativeSyncParcel] {
+    static func pddPackages(accountID: String, manual: Bool = false) async throws -> [NativeSyncParcel] {
         let json = try await pddJSON("/api/express_trackbox/station/package",
                                      body: ["entry_source": "9", "dynamic_qrcode": false,
                                             "install_token": "", "dp_source": "", "redirect_app": false], accountID: accountID)
         let root = SyncJSON.dict(json["result"])
         let data = SyncJSON.dict(json["data"])
         let inner = SyncJSON.dict(data["result"])
-        let groups = [root, data, inner, json].lazy.map {
-            SyncJSON.list($0["combine_list"] ?? $0["combineList"])
-        }.first(where: { !$0.isEmpty }) ?? []
+        let lists = [root, data, inner, json].compactMap {
+            ($0["combine_list"] ?? $0["combineList"]) as? [[String: Any]]
+        }
+        guard let groups = lists.first(where: { !$0.isEmpty }) ?? lists.first else {
+            throw NativeSyncError.badResponse("拼多多未返回可识别的驿站列表")
+        }
         var output: [NativeSyncParcel] = []
         let cursorKey = "native.pdd.stationCursor." + accountID
         func activeItems(_ group: [String: Any]) -> [[String: Any]] {
@@ -125,6 +131,8 @@ import WebKit
         }
         let candidates = groups.flatMap(activeItems)
         let count = candidates.count
+        let limit = manual ? 12 : 6
+        var index = 0
         let byOrder = Dictionary(grouping: candidates) { SyncJSON.first($0, ["order_sn", "orderSn"]) }
         let existing = ParcelStore.shared.snapshot.parcels
         let start = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(count, 1)
@@ -132,6 +140,7 @@ import WebKit
             let station = SyncJSON.first(group, ["station_name", "company_name"])
             for item in activeItems(group) {
                 try Task.checkCancellation()
+                defer { index += 1 }
                 var p = NativeSyncParcel(source: "pdd")
                 p.accountID = accountID
                 let embedded = SyncJSON.dict(item["shipping"] ?? item["shipping_info"] ?? item["shippingInfo"])
@@ -173,7 +182,7 @@ import WebKit
                 if p.tracks.isEmpty { p.tracks = pddNodes(item) }
                 if SyncJSON.isMail(p.mailNo) || (p.mailNo.isEmpty && !order.isEmpty) {
                     // Detailed route is fetched only for a small, bounded batch.
-                    if (output.count + count - start) % max(1, count) < 12 {
+                    if (index + count - start) % max(1, count) < limit {
                         do {
                             let detail = try await pddTrack(p.mailNo, accountID: accountID, orderSN: order, sourceType: sourceType)
                             if !detail.company.isEmpty { p.company = detail.company }
@@ -220,7 +229,7 @@ import WebKit
         }
         let coded = output.filter { !$0.code.isEmpty }.count
         ParcelRunLog.record("拼多多", "原生驿站列表 \(count) 件，有码 \(coded) 件")
-        if count > 12 { UserDefaults.standard.set((start + 12) % count, forKey: cursorKey) }
+        if count > limit { UserDefaults.standard.set((start + limit) % count, forKey: cursorKey) }
         // Collected parcels may drop out of the station list. Recheck their
         // waybills through the same authorized account and keep the work bounded.
         let seen = Set(output.map { $0.mailNo.uppercased() })
@@ -235,25 +244,29 @@ import WebKit
         }.sorted { $0.uuid < $1.uuid }
         if !missing.isEmpty {
             let key = "native.pdd.missingTrackCursor." + accountID
-            let cursor = max(0, UserDefaults.standard.integer(forKey: key)) % missing.count
-            let batch = (missing.dropFirst(cursor) + missing.prefix(cursor)).prefix(3)
+            let round = UserDefaults.standard.integer(forKey: key)
+            let batch = SyncBatch.select(missing, limit: manual ? 8 : 3, round: round) {
+                $0.isPending ? 0 : 1
+            }
             for parcel in batch {
                 try Task.checkCancellation()
                 let ref = parcel.pddLookups[accountID]
                 guard let mail = parcel.mailNo, let detail = try? await pddTrack(mail, accountID: accountID,
                     orderSN: ref?.orderSN ?? "", sourceType: ref?.sourceType ?? ""),
-                      !detail.nodes.isEmpty || detail.status != nil else { continue }
+                      !detail.nodes.isEmpty || detail.status != nil || !detail.code.isEmpty else { continue }
                 var row = NativeSyncParcel(source: "pdd")
                 row.accountID = accountID
                 row.mailNo = mail
                 row.company = detail.company
+                row.code = detail.code
+                row.arrived = !detail.code.isEmpty || detail.status == .pending
                 row.latest = detail.latest
                 row.summaryStatus = detail.status
                 row.tracks = detail.nodes
                 output.append(row)
             }
             try Task.checkCancellation()
-            UserDefaults.standard.set((cursor + batch.count) % missing.count, forKey: key)
+            UserDefaults.standard.set(SyncBatch.next(round), forKey: key)
         }
         return output
     }

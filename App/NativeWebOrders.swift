@@ -79,7 +79,7 @@ private struct WebShipment: Decodable {
     @Published private(set) var activeAccountID: String?
     @Published private(set) var sequence = 0
     @Published private var pending: [String] = []
-    private var activeAutomatic = false
+    private(set) var activeAutomatic = false
     private var foregroundPaused = false
     private var isRunning = false
     private var timeoutTask: Task<Void, Never>?
@@ -225,19 +225,24 @@ private struct WebShipment: Decodable {
         let retryAfter = UserDefaults.standard.double(
             forKey: "native.web.retry." + platform + "." + selected + ".after"
         )
+        if UserDefaults.standard.double(forKey: "native.web.limited." + job) > Date().timeIntervalSince1970 {
+            queueDecisions[job] = "平台限制访问，请等待十分钟后再试"
+            return false
+        }
         if !force && Date().timeIntervalSince1970 < retryAfter {
             queueDecisions[job] = "自动同步暂缓，等候失败退避窗口结束"
             ParcelRunLog.record(platform, "自动同步暂缓：此前网页读取失败，等待退避时间")
             return false
         }
         let generation = ParcelAccounts.syncGeneration(selected)
-        guard ParcelAccounts.canSync(platform, accountID: selected),
-              await ParcelAccounts.hasSession(platform, accountID: selected),
+        guard ParcelAccounts.canSync(platform, accountID: selected) else { return false }
+        let hasSession = await ParcelAccounts.hasSession(platform, accountID: selected)
+        guard hasSession,
               ParcelAccounts.canSync(platform, accountID: selected),
               ParcelAccounts.syncGeneration(selected) == generation,
               !foregroundPaused, UIApplication.shared.applicationState == .active else {
-            queueDecisions[job] = "当前账号网页登录会话失效，请重新登录"
-            if force { ParcelRunLog.record(platform, "未排队：当前账号网页登录会话无效") }
+            queueDecisions[job] = hasSession ? "账号或前台状态已变化，已取消本次请求" : "当前账号缺少登录信息，请重新登录"
+            if force { ParcelRunLog.record(platform, "未排队，" + (queueDecisions[job] ?? "")) }
             return false
         }
         let key = "native.web.autosync.at." + platform + "." + selected
@@ -358,6 +363,8 @@ private struct WebShipment: Decodable {
         if retained, let accountID = activeAccountID {
             ParcelRunLog.record("拼多多", message, level: succeeded ? "成功" : "警告")
             UserDefaults.standard.set(message, forKey: "native.pdd.orders.result." + accountID)
+            AccountQueryState.web(failure: succeeded ? nil : message, captured: !partialPackages.isEmpty)
+                .save("pdd", accountID)
             recordOutcome(platform: "pdd", accountID: activeAccountID, success: succeeded)
         }
         if !succeeded, retained, partialPackages.isEmpty, let accountID = activeAccountID {
@@ -402,12 +409,21 @@ private struct WebShipment: Decodable {
         let retained = activeAccountID.map { accountID in
             ParcelAccounts.canSync(platform, accountID: accountID)
         } ?? false
-        // A partial capture is useful work, not a completely failed account.
-        // Keep normal foreground retries available on the next refresh cycle.
-        let recovered = partialPackages.isEmpty ? packages : partialPackages
+        // The final result may include a split shipment received after the last checkpoint.
+        var recovered = packages
+        for row in partialPackages where !recovered.contains(where: {
+            $0.orderID == row.orderID && (row.mailNo.isEmpty || $0.mailNo.uppercased() == row.mailNo.uppercased())
+        }) { recovered.append(row) }
+        if retained, let account = activeAccountID {
+            AccountQueryState.web(failure: failure, captured: !recovered.isEmpty).save(platform, account)
+        }
+        if retained, let account = activeAccountID, failure?.contains("平台限制访问") == true {
+            UserDefaults.standard.set(Date().timeIntervalSince1970 + 600,
+                                      forKey: "native.web.limited." + platform + "|" + account)
+        }
         if retained {
             recordOutcome(platform: platform, accountID: activeAccountID,
-                          success: failure == nil || !recovered.isEmpty)
+                          success: failure == nil)
         }
         if failure != nil, recovered.isEmpty, retained, let accountID = activeAccountID {
             Task { await ParcelNotifications.notifySyncFailure(
@@ -504,7 +520,7 @@ private struct WebOrderLane: View {
                             }
                         }
                     } else if ShopOrderReader.supports(platform) {
-                        ShopOrderReader(platform: platform, accountID: accountID) { rows, error in
+                        ShopOrderReader(platform: platform, accountID: accountID, sequence: generation) { rows, error in
                             sync.finish(platform, packages: rows, failure: error,
                                         expectedAccountID: accountID, expectedSequence: generation)
                         }
@@ -1225,21 +1241,25 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     let existing = ParcelStore.shared.snapshot.parcels.filter {
                         ($0.isTransit || $0.isPending) && $0.allOrderIDs.contains(where: { $0.hasPrefix(prefix) })
                     }.sorted { ($0.trackUpdatedAt ?? 0) < ($1.trackUpdatedAt ?? 0) }
-                    for parcel in existing.prefix(5) {
+                    let missing = existing.filter { parcel in
+                        !parcel.allOrderIDs.contains { $0.hasPrefix(prefix) && knownIDs.contains(String($0.dropFirst(prefix.count))) }
+                    }
+                    let round = UserDefaults.standard.integer(forKey: "native.web.orderCursor.jd." + account)
+                    for parcel in SyncBatch.select(missing, limit: 5, round: round, rank: { $0.isPending ? 0 : 1 }) {
                         let id = String((parcel.allOrderIDs.first(where: { $0.hasPrefix(prefix) }) ?? "").dropFirst(prefix.count))
                         guard id.range(of: #"^\d{8,}$"#, options: .regularExpression) != nil,
                               knownIDs.insert(id).inserted else { continue }
                         available.insert(WebOrder(id: id, title: parcel.itemTitle ?? "", status: "", sku: "", shop: ""), at: 0)
                     }
                 }
+                let owner = self.accountID ?? ParcelAccounts.activeID(for: self.platform)
+                let prefix = (owner == ParcelAccounts.legacyID(self.platform) ? self.platform : self.platform + ":" + owner) + ":"
+                let open = ParcelStore.shared.snapshot.parcels.filter { !$0.isDone }
+                let openIDs = Set(open.flatMap { $0.allOrderIDs })
+                let unsignedIDs = Set(open.filter { !$0.isSigned }.flatMap { $0.allOrderIDs })
                 let eligible = available.filter { order in
                     guard order.id.range(of: #"^\d{8,}$"#, options: .regularExpression) != nil else { return false }
-                    let account = self.accountID ?? ParcelAccounts.activeID(for: self.platform)
-                    let prefix = account == ParcelAccounts.legacyID(self.platform) ? self.platform : self.platform + ":" + account
-                    let known = ParcelStore.shared.snapshot.parcels.contains {
-                        $0.allOrderIDs.contains(prefix + ":" + order.id) && !$0.isDone &&
-                            (!$0.isSigned || order.summaryStatus == .picked)
-                    }
+                    let known = (order.summaryStatus == .picked ? openIDs : unsignedIDs).contains(prefix + order.id)
                     if known { return true }
                     if order.summaryStatus == .picked || order.summaryStatus == .signed || order.summaryStatus == .delivered {
                         return false
@@ -1249,15 +1269,13 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     } && (!order.status.contains("已签收") ||
                         (self.platform == "jd" && (!(order.code ?? "").isEmpty || Parcel.isStationArrival(order.summary ?? ""))))
                 }
-                let limit = self.platform == "jd" ? 15 : 10
-                let cursorKey = "native.web.orderCursor." + self.platform + "." + (self.accountID ?? "default")
-                let cursor = eligible.isEmpty ? 0 : max(0, UserDefaults.standard.integer(forKey: cursorKey)) % eligible.count
-                let rotated = Array(eligible.dropFirst(cursor)) + Array(eligible.prefix(cursor))
-                let owner = self.accountID ?? ParcelAccounts.activeID(for: self.platform)
-                let prefix = (owner == ParcelAccounts.legacyID(self.platform) ? self.platform : self.platform + ":" + owner) + ":"
-                let activeIDs = Set(ParcelStore.shared.snapshot.parcels.filter { $0.isTransit || $0.isPending }.flatMap { $0.allOrderIDs })
-                let active = rotated.filter { activeIDs.contains(prefix + $0.id) }
-                let other = rotated.filter { !activeIDs.contains(prefix + $0.id) }
+                let queue = NativeWebAutoSync.shared
+                let limit = self.platform == "jd" ? (queue.activeAutomatic ? 8 : 15) : (queue.activeAutomatic ? 6 : 10)
+                let cursorKey = "native.web.orderCursor." + self.platform + "." + owner
+                let round = UserDefaults.standard.integer(forKey: cursorKey)
+                let live = ParcelStore.shared.snapshot.parcels.filter { $0.isTransit || $0.isPending }
+                let activeIDs = Set(live.flatMap { $0.allOrderIDs })
+                let pendingIDs = Set(live.filter { $0.isPending }.flatMap { $0.allOrderIDs })
                 if self.platform == "jd" {
                     // Preserve all verified active summaries before applying the detail-query budget.
                     for order in eligible where order.verified == true {
@@ -1265,13 +1283,16 @@ private struct NativeWebOrderReader: UIViewRepresentable {
                     }
                 }
                 let done = NativeWebAutoSync.shared.completedBeforePause(self.platform, owner)
-                self.orders = Array((active + other).filter { !done.contains($0.id) }.prefix(limit))
+                self.orders = SyncBatch.select(eligible.filter { !done.contains($0.id) }, limit: limit, round: round) {
+                    let key = prefix + $0.id
+                    return pendingIDs.contains(key) ? 0 : (activeIDs.contains(key) ? 1 : 2)
+                }
                 if self.orders.isEmpty && !eligible.isEmpty && !done.isEmpty {
                     self.finished = true
                     self.onComplete(self.loaded, nil)
                     return
                 }
-                UserDefaults.standard.set(eligible.isEmpty ? 0 : (cursor + self.orders.count) % eligible.count, forKey: cursorKey)
+                UserDefaults.standard.set(SyncBatch.next(round), forKey: cursorKey)
                 self.record("筛选后可查询 \(self.orders.count) 笔订单")
                 if self.platform == "jd" && self.orders.isEmpty && result.structured == true && self.usedJDFallback {
                     self.record("官方结构化订单列表已返回，但没有传统快递或待取订单；不把秒送等 DOM 内容误当快递")

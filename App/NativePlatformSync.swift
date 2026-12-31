@@ -22,6 +22,33 @@ enum NativeSyncError: LocalizedError {
         }
     }
 }
+// A detail endpoint can refuse a request after the list succeeded. Stop further
+// transport calls for the same account, even when an optional lookup catches the error.
+struct ProviderCooldown {
+    let key: String
+
+    init(_ platform: String, _ account: String) {
+        key = "native.provider.limited." + platform + "|" + account
+    }
+
+    var active: Bool { UserDefaults.standard.double(forKey: key) > Date().timeIntervalSince1970 }
+
+    func check() throws {
+        try Task.checkCancellation()
+        if active { throw NativeSyncError.unavailable(AccountQueryState.limited.rawValue) }
+    }
+
+    func limit() -> NativeSyncError {
+        UserDefaults.standard.set(Date().timeIntervalSince1970 + 600, forKey: key)
+        return .unavailable(AccountQueryState.limited.rawValue)
+    }
+
+    func checkHTTP(_ status: Int) throws {
+        if status == 429 || status == 403 { throw limit() }
+        if status == 401 { throw NativeSyncError.noLogin("账号登录已过期，请重新登录") }
+    }
+}
+
 struct NativeSyncParcel: Sendable {
     var source: String
     var accountID: String = ""
@@ -161,7 +188,7 @@ enum SyncJSON {
         ]
     }
     static func request(_ url: URL, method: String = "GET", headers: [String: String], body: Data? = nil,
-                        identityDiagnostics: Bool = false) async throws -> ([String: Any], HTTPURLResponse) {
+                        cooldown: ProviderCooldown, identityDiagnostics: Bool = false) async throws -> ([String: Any], HTTPURLResponse) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
         req.httpMethod = method
         req.httpBody = body
@@ -173,6 +200,7 @@ enum SyncJSON {
         let data: Data
         let response: URLResponse
         do {
+            try cooldown.check()
             (data, response) = try await URLSession.shared.data(for: req)
         } catch {
             if identityDiagnostics {
@@ -196,10 +224,8 @@ enum SyncJSON {
             ParcelRunLog.record("菜鸟身份码", "MTOP HTTP \(http.statusCode)，响应体 \(data.count) 字节",
                                 elapsed: Date().timeIntervalSince(started))
         }
+        try cooldown.checkHTTP(http.statusCode)
         guard (200..<300).contains(http.statusCode) else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw NativeSyncError.noLogin("账号会话失效或访问受限（HTTP \(http.statusCode)）")
-            }
             throw NativeSyncError.unavailable("请求失败（HTTP \(http.statusCode)）")
         }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -331,6 +357,8 @@ enum SyncJSON {
         let selected = accountID ?? ParcelAccounts.activeID(for: id)
         let generation = ParcelAccounts.syncGeneration(selected)
         guard id == "mi" || ParcelAccounts.canSync(id, accountID: selected) else { throw CancellationError() }
+        let cooldown = ProviderCooldown(id, selected)
+        if cooldown.active { throw NativeSyncDeferred(reason: AccountQueryState.limited.rawValue) }
         let job = id + "|" + selected
         guard activeJobs.insert(job).inserted else {
             throw NativeSyncDeferred(reason: "该账号已有同步任务")
@@ -353,52 +381,13 @@ enum SyncJSON {
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
         do {
             let incoming: [NativeSyncParcel]
-            if id == "pdd" { incoming = try await pddPackages(accountID: selected) }
+            var warnings: [String] = []
+            if id == "pdd" { incoming = try await pddPackages(accountID: selected, manual: force) }
             else if id == "cainiao" {
-                var rows = try await cainiaoPackages(accountID: selected)
-                let seen = Set(rows.map { $0.mailNo.uppercased() })
-                // After official sign-off a parcel may disappear from the
-                // active package list. Check a small bounded set of existing
-                // uncollected parcels belonging to THIS account for a newer
-                // status; never interpret missing parcels as collected.
-                let candidates = ParcelStore.shared.snapshot.parcels.filter { parcel in
-                    let source = parcel.source ?? parcel.srcApp?.id ?? ""
-                    let mail = parcel.mailNo ?? ""
-                    let linked = parcel.linkedAccounts ?? []
-                    let belongs = linked.contains(selected) ||
-                        (linked.isEmpty && selected == ParcelAccounts.legacyID("taobao"))
-                    // A Taobao order may later merge with a Cainiao station
-                    // record for the same mail number. Keep that record
-                    // eligible for a Cainiao status recheck.
-                    return (source == "cainiao" || source == "taobao") && belongs &&
-                        (parcel.isPending || parcel.isTransit || parcel.lifecycle == .unknown) &&
-                        SyncJSON.isMail(mail) && !seen.contains(mail.uppercased())
-                }.sorted { $0.uuid < $1.uuid }
-                let cursorKey = "native.cainiao.missingTrackCursor." + selected
-                let cursor = max(0, UserDefaults.standard.integer(forKey: cursorKey)) % max(1, candidates.count)
-                let batch = (candidates.dropFirst(cursor) + candidates.prefix(cursor)).prefix(3)
-                for parcel in batch {
-                    try Task.checkCancellation()
-                    guard let mail = parcel.mailNo,
-                          let detail = await cainiaoTrack(mail, accountID: selected),
-                          !detail.nodes.isEmpty || !detail.status.isEmpty || detail.empty else { continue }
-                    var updated = NativeSyncParcel(source: "cainiao")
-                    updated.accountID = selected
-                    updated.mailNo = mail
-                    updated.emptyCainiaoDetail = detail.empty
-                    updated.company = detail.company
-                    updated.tracks = detail.nodes
-                    updated.summaryStatus = detail.summaryStatus
-                    updated.latest = detail.status.isEmpty ?
-                        (detail.nodes.first?.text ?? "") : detail.status
-                    rows.append(updated)
-                }
-                try Task.checkCancellation()
-                UserDefaults.standard.set((cursor + batch.count) % max(1, candidates.count), forKey: cursorKey)
-                incoming = rows
+                incoming = try await cainiaoPackages(accountID: selected, manual: force, warnings: &warnings)
             }
             else if id == "fengchao" { incoming = try await NativeFengchao.packages(accountID: selected) }
-            else { incoming = try await NativeMiExpress.packages() }
+            else { incoming = try await NativeMiExpress.packages(manual: force) }
             let prepared = await Task.detached(priority: .utility) {
                 incoming.map { value in
                     var row = value
@@ -420,18 +409,25 @@ enum SyncJSON {
                     throw CancellationError()
                 }
             }
+            if cooldown.active { warnings.append(AccountQueryState.limited.rawValue) }
             let baselineKey = "native.sync.baseline." + id + "." + selected
             let hadBaseline = UserDefaults.standard.bool(forKey: baselineKey)
             let syncedAt = Date().timeIntervalSince1970
-            UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh")
+            if warnings.isEmpty { UserDefaults.standard.set(syncedAt, forKey: "native.home.lastRefresh") }
             let count = merge(prepared, notifyNewArrival: hadBaseline)
-            if count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
-            UserDefaults.standard.set(true, forKey: baselineKey)
+            if warnings.isEmpty && count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
+            if warnings.isEmpty { UserDefaults.standard.set(true, forKey: baselineKey) }
             let result = NativeSyncResult(
                 name: id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
-                found: incoming.count, imported: count, errors: [])
+                found: incoming.count, imported: count, errors: warnings)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id + "." + selected)
+            let state: AccountQueryState = cooldown.active ? .limited : (warnings.isEmpty ? .verified : .partial)
+            state.save(id == "pdd" ? "pddStation" : id, selected)
+            guard warnings.isEmpty else {
+                UserDefaults.standard.set(syncedAt + 300, forKey: retryKey)
+                return result
+            }
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id)
             UserDefaults.standard.set(syncedAt, forKey: "native.sync.success." + id + "." + selected)
             UserDefaults.standard.removeObject(forKey: retryKey)
@@ -452,14 +448,21 @@ enum SyncJSON {
             let failures = min(7, UserDefaults.standard.integer(forKey: failuresKey) + 1)
             UserDefaults.standard.set(failures, forKey: failuresKey)
             let isAuthFailure: Bool
+            var state: AccountQueryState = cooldown.active ? .limited : .unavailable
             if let nativeError = error as? NativeSyncError {
                 switch nativeError {
-                case .noLogin, .verify: isAuthFailure = true
+                case .noLogin:
+                    isAuthFailure = true
+                    state = .expired
+                case .verify:
+                    isAuthFailure = true
+                    state = .challenge
                 default: isAuthFailure = false
                 }
             } else {
                 isAuthFailure = false
             }
+            state.save(id == "pdd" ? "pddStation" : id, selected)
             let base = min(21_600.0, 300.0 * pow(2.0, Double(failures - 1)))
             let delay = isAuthFailure ? 24 * 3600.0 :
                 base * Double.random(in: 0.8...1.2)

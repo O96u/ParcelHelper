@@ -404,11 +404,16 @@ private final class ParcelBGTaskCompletion {
             $0.type == "delivery" && ($0.isTransit || $0.isPending) &&
             ForegroundPolicy.due(UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid), after: 1800) &&
             ($0.mailNo ?? "").range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil
-        }.sorted { $0.uuid < $1.uuid }
-        guard !candidates.isEmpty else { return nil }
+        }.sorted {
+            let a = UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid)
+            let b = UserDefaults.standard.double(forKey: "native.subscription.at." + $1.uuid)
+            return a == b ? $0.uuid < $1.uuid : a < b
+        }
         let cursor = max(0, UserDefaults.standard.integer(forKey: parcelCursorKey))
-        let candidate = candidates[cursor % candidates.count]
-        UserDefaults.standard.set((cursor + 1) % candidates.count, forKey: parcelCursorKey)
+        // Reserve every third background opportunity for in-transit parcels.
+        let preferPending = cursor % 3 != 2
+        guard let candidate = candidates.first(where: { $0.isPending == preferPending }) ?? candidates.first else { return nil }
+        UserDefaults.standard.set((cursor % 3 + 1) % 3, forKey: parcelCursorKey)
         guard let mail = candidate.mailNo else { return nil }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.subscription.at." + candidate.uuid)
         do {

@@ -26,6 +26,20 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         NativeWebAutoSync.shared.cancelAccount(accountID)
     }
 
+    static func resetQueryState(_ platform: String, account: String) {
+        let sources = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
+        for source in sources {
+            AccountQueryState.waiting.save(source, account)
+            for prefix in ["native.sync.result.", "native.sync.success.", "native.shop.cursor.", "native.web.orderCursor."] {
+                UserDefaults.standard.removeObject(forKey: prefix + source + "." + account)
+            }
+            UserDefaults.standard.removeObject(forKey: "native.web.completed." + source + "|" + account)
+        }
+        if platform == "pdd" {
+            UserDefaults.standard.removeObject(forKey: "native.pdd.orders.result." + account)
+        }
+    }
+
     static func canonical(_ platform: String) -> String {
         platform == "cainiao" ? "taobao" : platform
     }
@@ -204,11 +218,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
             try await WKWebsiteDataStore.remove(forIdentifier: uuid)
             write(saved.filter { $0.id != account.id })
         }
-        if ShopOrderReader.supports(account.platform) {
-            for key in ["native.sync.result.", "native.sync.success.", "native.shop.cursor."] {
-                UserDefaults.standard.removeObject(forKey: key + account.platform + "." + account.id)
-            }
-        }
+        resetQueryState(account.platform, account: account.id)
         ParcelStore.shared.removeImportedParcels(linkedTo: account.id, platform: account.platform)
         if wasDefault {
             // Prefer another genuinely authorized profile. Do not silently
@@ -620,6 +630,20 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
     }
 }
 
+private struct QueryStateLabel: View {
+    @AppStorage private var state: String
+    let label: String
+    init(_ platform: String, _ account: String, label: String = "") {
+        self.label = label
+        _state = AppStorage(wrappedValue: AccountQueryState.waiting.rawValue,
+                            AccountQueryState.key(platform, account))
+    }
+    var body: some View {
+        Text(label + state).font(.caption)
+            .foregroundStyle(state == AccountQueryState.verified.rawValue ? Color.green : Color.secondary)
+    }
+}
+
 private struct DouyinMallPermission: View {
     let accountID: String
     @AppStorage private var allowed: Bool
@@ -634,6 +658,7 @@ private struct DouyinMallPermission: View {
             get: { allowed },
             set: { value in
                 allowed = value
+                AccountQueryState.waiting.save("douyin", accountID)
                 ParcelAccounts.invalidateSync(accountID)
             }
         ))
@@ -880,8 +905,10 @@ struct MultiAccountPage: View {
                 guard loginAccount?.id == account.id else { return }
                 ParcelAccounts.select(draft.id, for: kind)
                 draftAccount = nil
-                notice = "账号已授权并添加，已设为默认账号。"
+                notice = "已保存登录信息并设为默认账号，等待订单查询验证。"
             }
+            ParcelAccounts.invalidateSync(account.id)
+            ParcelAccounts.resetQueryState(kind, account: account.id)
             if kind == "pdd" { PddAccountProtection.didAuthorize() }
             loginAccount = nil
             await reload()
@@ -905,11 +932,12 @@ struct MultiAccountPage: View {
                     .clipShape(RoundedRectangle(cornerRadius: 13))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(account.nickname).font(.headline)
-                    Text(validAccounts.contains(account.id) ?
-                         "网页登录已授权" : "网页登录状态待验证")
-                        .font(.caption)
-                        .foregroundStyle(validAccounts.contains(account.id) ?
-                                         Color.green : Color.secondary)
+                    if validAccounts.contains(account.id) {
+                        QueryStateLabel(brandID, account.id, label: kind == "pdd" ? "购物订单 · " : "")
+                        if kind == "pdd" { QueryStateLabel("pddStation", account.id, label: "驿站 · ") }
+                    } else {
+                        Text("网页登录状态待验证").font(.caption).foregroundStyle(.secondary)
+                    }
                     // Read the timestamp of the platform currently shown.
                     let key = "native.sync.success." + brandID + "." + account.id
                     let cainiaoResult = UserDefaults.standard.string(

@@ -773,3 +773,60 @@ enum StationMatcher {
         return best?.0
     }
 }
+
+// Reserve a slot per nonempty class before filling the remaining slots in priority order.
+// Rotating inside each class avoids starving new orders behind a full active queue.
+enum SyncBatch {
+    static func select<T>(_ items: [T], limit: Int, round: Int, rank: (T) -> Int) -> [T] {
+        guard limit > 0, !items.isEmpty else { return [] }
+        let groups = Dictionary(grouping: items, by: rank)
+        let keys = groups.keys.sorted()
+        let turn = max(0, round)
+        if keys.count > limit {
+            return (0..<limit).map { i in
+                let group = groups[keys[(turn % keys.count + i) % keys.count]]!
+                return group[(turn / keys.count) % group.count]
+            }
+        }
+        var spare = limit - keys.count
+        var result: [T] = []
+        for key in keys {
+            guard let group = groups[key] else { continue }
+            let size = min(group.count, spare + 1)
+            spare -= size - 1
+            let start = (turn % group.count) * size % group.count
+            for i in 0..<size { result.append(group[(start + i) % group.count]) }
+        }
+        return result
+    }
+
+    static func next(_ round: Int) -> Int {
+        round < 0 || round == Int.max ? 0 : round + 1
+    }
+}
+
+enum AccountQueryState: String {
+    case waiting = "已登录，尚未验证查询"
+    case verified = "最近一次查询成功"
+    case partial = "查询未完成，已保留有效结果"
+    case limited = "平台限制访问，请稍后再试"
+    case challenge = "需要完成平台安全验证"
+    case expired = "登录已失效，请重新登录"
+    case unavailable = "查询暂不可用，已保留登录信息"
+
+    static func web(failure: String?, captured: Bool) -> Self {
+        guard let failure else { return .verified }
+        if failure.contains("平台限制访问") { return .limited }
+        if ["需要安全验证", "要求官方安全验证", "完成平台安全验证", "需要官方安全验证"].contains(where: failure.contains) { return .challenge }
+        if ["会话已失效", "登录已过期", "需要重新登录", "请先登录"].contains(where: failure.contains) { return .expired }
+        return captured ? .partial : .unavailable
+    }
+
+    static func key(_ platform: String, _ account: String) -> String {
+        "native.query.state." + platform + "." + account
+    }
+
+    func save(_ platform: String, _ account: String) {
+        UserDefaults.standard.set(rawValue, forKey: Self.key(platform, account))
+    }
+}

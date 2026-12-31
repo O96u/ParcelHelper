@@ -50,6 +50,7 @@ private final class ShopNoRedirect: NSObject, URLSessionTaskDelegate {
 struct ShopOrderReader: UIViewRepresentable {
     let platform: String
     let accountID: String
+    let sequence: Int
     let completion: ([NativeSyncParcel], String?) -> Void
 
     static func supports(_ id: String) -> Bool { id == "vmall" || id == "mistore" || id == "douyin" }
@@ -60,6 +61,7 @@ struct ShopOrderReader: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = ParcelAccounts.webStore(for: platform, accountID: accountID)
         config.mediaTypesRequiringUserActionForPlayback = .all
+        config.userContentController.addScriptMessageHandler(context.coordinator, contentWorld: .defaultClient, name: "shopProgress")
         if platform == "douyin" {
             config.userContentController.addScriptMessageHandler(context.coordinator, contentWorld: .defaultClient, name: "shopRead")
         }
@@ -73,6 +75,7 @@ struct ShopOrderReader: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) {}
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.finished = true
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "shopProgress", contentWorld: .defaultClient)
         view.configuration.userContentController.removeScriptMessageHandler(forName: "shopRead", contentWorld: .defaultClient)
         view.navigationDelegate = nil
         view.stopLoading()
@@ -101,7 +104,10 @@ struct ShopOrderReader: UIViewRepresentable {
         }
 
         private var current: Bool {
-            !finished && ParcelAccounts.canSync(reader.platform, accountID: reader.accountID) &&
+            !finished && NativeWebAutoSync.shared.sequence == reader.sequence &&
+                NativeWebAutoSync.shared.activeAccountID == reader.accountID &&
+                NativeWebAutoSync.shared.activePlatform == reader.platform &&
+                ParcelAccounts.canSync(reader.platform, accountID: reader.accountID) &&
                 ParcelAccounts.syncGeneration(reader.accountID) == generation
         }
 
@@ -109,7 +115,22 @@ struct ShopOrderReader: UIViewRepresentable {
                                    didReceive message: WKScriptMessage,
                                    replyHandler: @escaping (Any?, String?) -> Void) {
             let origin = message.frameInfo.securityOrigin
-            guard current, reader.platform == "douyin", reading, readCount < 18,
+            if message.name == "shopProgress" {
+                let host = reader.platform == "vmall" ? "m.vmall.com" : reader.platform == "mistore" ? "m.mi.com" : "www.douyin.com"
+                guard current, reading, message.frameInfo.isMainFrame, origin.protocol == "https",
+                      origin.host == host, origin.port == 0 || origin.port == 443,
+                      let text = message.body as? String, text.utf8.count <= 2_000_000,
+                      let rows = try? JSONDecoder().decode([Shipment].self, from: Data(text.utf8)) else {
+                    replyHandler(nil, "cancelled"); return
+                }
+                for row in parcels(rows) {
+                    NativeWebAutoSync.shared.checkpoint(row, platform: reader.platform,
+                        accountID: reader.accountID, generation: reader.sequence)
+                }
+                replyHandler(true, nil)
+                return
+            }
+            guard current, reader.platform == "douyin", reading, readCount < (NativeWebAutoSync.shared.activeAutomatic ? 18 : 34),
                   message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == "www.douyin.com",
                   origin.port == 0 || origin.port == 443,
                   let input = message.body as? [String: String], let address = input["url"],
@@ -168,6 +189,29 @@ struct ShopOrderReader: UIViewRepresentable {
             }
         }
 
+        private func parcels(_ rows: [Shipment]) -> [NativeSyncParcel] {
+            let platform = reader.platform
+            return rows.compactMap { row -> NativeSyncParcel? in
+                guard SyncJSON.isMail(row.mail), row.mail != row.id else { return nil }
+                var p = NativeSyncParcel(source: platform)
+                p.accountID = self.reader.accountID
+                p.orderID = row.id
+                p.orderStatus = row.status
+                p.mailNo = row.mail
+                p.title = row.title
+                p.company = row.company
+                p.tracks = TrackMerge.ordered(row.tracks)
+                p.latest = p.tracks.first?.text ?? row.status
+                p.code = SyncJSON.pickup(row.code)
+                p.station = row.station
+                let status = Parcel.trackingStatus(p.latest)
+                if status == .picked || status == .delivered || status == .signed { p.code = "" }
+                p.arrived = !p.code.isEmpty || (row.status == "待取件" && status != .picked && status != .delivered)
+                if p.arrived { p.summaryStatus = .pending }
+                return p
+            }
+        }
+
         private func end(_ rows: [NativeSyncParcel], _ error: String?) {
             guard !finished else { return }
             finished = true
@@ -194,7 +238,19 @@ struct ShopOrderReader: UIViewRepresentable {
             }
             reading = true
             let key = "native.shop.cursor." + platform + "." + reader.accountID
-            let args: [String: Any] = ["nativeFirst": platform == "douyin" && DouyinMallSession.enabled(reader.accountID),
+            let lane = NativeWebAutoSync.shared
+            let owner = reader.accountID
+            let prefix = (owner == ParcelAccounts.legacyID(platform) ? platform : platform + ":" + owner) + ":"
+            var priorities: [String: Int] = [:]
+            for parcel in ParcelStore.shared.snapshot.parcels where parcel.isPending || parcel.isTransit {
+                for key in parcel.allOrderIDs where key.hasPrefix(prefix) {
+                    let id = String(key.dropFirst(prefix.count))
+                    priorities[id] = min(priorities[id] ?? 2, parcel.isPending ? 0 : 1)
+                }
+            }
+            let args: [String: Any] = ["manual": !lane.activeAutomatic, "priorities": priorities,
+                                       "completed": Array(lane.completedBeforePause(platform, owner)),
+                                       "nativeFirst": platform == "douyin" && DouyinMallSession.enabled(reader.accountID),
                                        "platform": platform, "start": max(0, UserDefaults.standard.integer(forKey: key))]
             view.callAsyncJavaScript(ShopOrderReader.script, arguments: args, in: nil, in: .defaultClient) { [weak self] result in
                 guard let self, !self.finished else { return }
@@ -206,25 +262,7 @@ struct ShopOrderReader: UIViewRepresentable {
                 if platform == "douyin", let diagnostic = output.diagnostic {
                     ParcelRunLog.record("抖音", String(diagnostic.prefix(150)))
                 }
-                let parcels = output.rows.compactMap { row -> NativeSyncParcel? in
-                    guard SyncJSON.isMail(row.mail), row.mail != row.id else { return nil }
-                    var p = NativeSyncParcel(source: platform)
-                    p.accountID = self.reader.accountID
-                    p.orderID = row.id
-                    p.orderStatus = row.status
-                    p.mailNo = row.mail
-                    p.title = row.title
-                    p.company = row.company
-                    p.tracks = TrackMerge.ordered(row.tracks)
-                    p.latest = p.tracks.first?.text ?? row.status
-                    p.code = SyncJSON.pickup(row.code)
-                    p.station = row.station
-                    let status = Parcel.trackingStatus(p.latest)
-                    if status == .picked || status == .delivered || status == .signed { p.code = "" }
-                    p.arrived = !p.code.isEmpty || (row.status == "待取件" && status != .picked && status != .delivered)
-                    if p.arrived { p.summaryStatus = .pending }
-                    return p
-                }
+                let parcels = self.parcels(output.rows)
                 guard self.current else { return }
                 UserDefaults.standard.set(output.cursor, forKey: key)
                 self.end(parcels, output.error)
@@ -236,9 +274,15 @@ struct ShopOrderReader: UIViewRepresentable {
     const hw = platform === 'vmall';
     const mi = platform === 'mistore';
     const rows = [], orders = new Map(), seen = new Set();
+    const full=typeof manual!=='undefined'&&manual;
+    const ranks=typeof priorities==='undefined'?{}:priorities;
+    const resumed=new Set(typeof completed==='undefined'?[]:completed);
     let cursor = start, error = null;
+    const limited='平台限制访问，请等待十分钟后再试';
+    const challenge='请在账号页完成平台安全验证';
+    const failure=()=>reason==='访问受限'?limited:reason==='需要验证'?challenge:stop;
     let webCount=0,nativeCount=0,http='-',business='-',stage='页面校验',reason='正常';
-    const output = () => JSON.stringify({rows, cursor, error,diagnostic:platform==='douyin'?
+    const output = () => JSON.stringify({rows, cursor, error:error===stop?failure():error,diagnostic:platform==='douyin'?
       stage+'，HTTP '+http+'，业务码 '+business+'，网页请求 '+webCount+' 次，原生请求 '+nativeCount+' 次，识别订单 '+orders.size+' 笔，有效运单 '+rows.length+' 件，'+reason:undefined});
     const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
     const list = x => Array.isArray(x) ? x : [];
@@ -248,7 +292,7 @@ struct ShopOrderReader: UIViewRepresentable {
     if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
       {reason="页面来源或登录验证未通过";error=stop;return output()}
     if (/安全验证|滑块验证|访问过于频繁|请先登录/.test((document.body?.innerText||'').slice(0,1500)))
-      {reason="页面来源或登录验证未通过";error=stop;return output()}
+      {reason=/访问过于频繁/.test(document.body.innerText)?'访问受限':/安全验证|滑块验证/.test(document.body.innerText)?'需要验证':'未获登录授权';error=stop;return output()}
 
     async function request(url, options={}) {
       const controller = new AbortController(), timer = setTimeout(()=>controller.abort(), 8000);
@@ -279,7 +323,8 @@ struct ShopOrderReader: UIViewRepresentable {
             const code=String(data.status_code??data.code??data.st??'0');
             business=/^[0-9]{1,10}$/.test(code)?code:'-';
             const msg=data.msg||data.status_msg||data.message||'';
-            if(code==='403'||code==='429'||/安全验证|验证码|人机验证|访问频繁|滑块验证/.test(msg)){reason='需要验证';throw stop}
+            if(code==='429'||/访问频繁|访问过于频繁/.test(msg)){reason='访问受限';throw stop}
+            if(code==='403'||/安全验证|验证码|人机验证|滑块验证/.test(msg)){reason='需要验证';throw stop}
             if(/^(250000002|10001010A|401)$/.test(code)||/未登录|请.*登录/.test(msg)){
               retryLogin=true;reason='订单接口未认可登录';throw unavailable;
             }
@@ -321,9 +366,10 @@ struct ShopOrderReader: UIViewRepresentable {
           const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),8000);
           try{
             const res=await fetch(endpoint+'csrftoken.js',{credentials:'include',redirect:'error',signal:ctl.signal});
-            if(!res.ok)throw stop;
+            if(res.status===429||res.status===403){reason='访问受限';throw stop}
+            if(!res.ok)throw unavailable;
             const token=(await res.text()).match(/csrftoken\s*=\s*["']([a-zA-Z0-9_-]+)["']/i)?.[1];
-            if(!token)throw stop;
+            if(!token)throw unavailable;
             document.cookie='CSRF-TOKEN='+token+'; Domain=.vmall.com; Path=/; Secure; SameSite=Lax';
             csrf=token;
           }finally{clearTimeout(timer)}
@@ -341,7 +387,7 @@ struct ShopOrderReader: UIViewRepresentable {
     async function hwOrders(){
       const states={'4':'正在出库','5':'等待发货','501':'部分出库','6':'待收货','601':'部分发货','7':'已完成'};
       const visited=new Set();
-      for(let pageNo=1;pageNo<=3;pageNo++){
+      for(let pageNo=1;pageNo<=(full?6:3);pageNo++){
         const data=await vmall('mcp/order/queryOrderListNoneCar',{pageNo,pageSize:10,live:1,queryHis:false,
           optionalDataForEopRtn:['shopBaseInfo'],optionalDataList:['skuCodeTopicDTO'],sortType:'DESC',fromRN:true});
         if(!Array.isArray(data.orderList))throw unavailable;
@@ -396,7 +442,7 @@ struct ShopOrderReader: UIViewRepresentable {
       }
     }
     async function miOrders() {
-      for(let page=1; page<=3; page++){
+      for(let page=1; page<=(full?6:3); page++){
         const r=await miRequest('order_list',page===1?{type:''}:{type:'',pageindex:page});
         const batch=r.data?.list;
         if(!Array.isArray(batch))throw unavailable;
@@ -461,7 +507,8 @@ struct ShopOrderReader: UIViewRepresentable {
       for(const tab of [3,2,0]){
         let next=null;
         const cursors=new Set();
-        for(let page=0;page<(tab===3?4:2);page++){
+        const maxPages=full?(tab?8:4):(tab?2:1);
+        for(let page=0;page<maxPages;page++){
           const body={ex_params:{is_split:'0',is_in_applet:false,is_in_first_applet_page:false,page_type:'YATA_Android',
             query_type:1,order_list_params:{tab,is_first_enter:!next},hide_guess_you_like:true,
             yata_session_id:next?.session,custom_dynamic_params:{}},yata_version:'1.23.9',query_params:next?.params};
@@ -469,12 +516,11 @@ struct ShopOrderReader: UIViewRepresentable {
             const data=await request('https://ec.ecombdapi.com/order/yata/orderListQuery',
               {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
             if(Array.isArray(data.data)&&data.data.length===0)emptyList=true;
-            const count=orders.size;
             dyOrders(data);
             next=nextPage(data);
-            if(!next||page&&orders.size===count||orders.size>=100)break;
+            if(!next||orders.size>=100)break;
             const token=JSON.stringify(next.params);
-            if(cursors.has(token))break;
+            if(cursors.has(token)){partial=true;break}
             cursors.add(token);
           }catch(e){if(e===stop)throw stop;partial=true;break}
         }
@@ -524,23 +570,36 @@ struct ShopOrderReader: UIViewRepresentable {
       catch(e){if(!orders.size||e===stop&&platform!=='douyin')throw e;error=e===stop?stop:'后续订单页未能读取'}
       const active=[...orders.values()].filter(o=>!o.closed&&o.status&&!/取消|关闭|已退款|退款成功|待付|未支付|待发货|等待发货|自提/.test(o.status));
       const done=o=>/已签收|已收货|交易成功|已完成/.test(o.status);
-      active.sort((a,b)=>Number(done(a))-Number(done(b)));
+      const rank=o=>ranks[o.id]??(done(o)?3:2);
+      active.sort((a,b)=>rank(a)-rank(b));
       if(!hw&&!mi&&active.some(o=>!done(o))) {
-        for(let i=active.length-1;i>=0;i--)if(done(active[i]))active.splice(i,1);
+        for(let i=active.length-1;i>=0;i--)if(done(active[i])&&rank(active[i])===3)active.splice(i,1);
       }
-      const n=active.length;
-      for(let i=0;i<Math.min(n,6);i++){
-        const order=active[(start+i)%n];
+      const todo=active.filter(o=>!resumed.has(o.id));
+      const n=todo.length, budget=full?12:6;
+      const groups=[0,1,2,3].map(k=>todo.filter(o=>rank(o)===k)).filter(g=>g.length);
+      let spare=budget-groups.length;
+      const batch=[];
+      for(const group of groups){
+        const take=Math.min(group.length,spare+1);
+        spare-=take-1;
+        const offset=groups.length===1?start:(start%group.length)*take;
+        for(let i=0;i<take;i++)batch.push(group[(offset+i)%group.length]);
+      }
+      for(const order of batch){
         if(error===stop){
           if(platform==='douyin'&&valid(order.mail||'',order.id))emit(order,order.mail,order.company,[]);
           continue;
         }
+        const before=rows.length;
         try{await details(order)}
         catch(e){if(e===stop)throw e;error='部分物流详情未能读取'}
-        cursor=(start+i+1)%n;
+        if(rows.length>before&&window.webkit?.messageHandlers?.shopProgress)
+          await window.webkit.messageHandlers.shopProgress.postMessage(JSON.stringify(rows.slice(before)));
+        cursor=groups.length===1?(cursor+1)%n:start+1;
       }
       if(error!==stop&&n&&!rows.length)error='已发现订单，但未读取到有效运单号';
-      if(!mi&&!hw&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
+      if(error!==stop&&!mi&&!hw&&orders.size&&![...orders.values()].some(o=>o.status))error='未识别到抖音订单状态';
     }catch(e){error=e===stop?stop:unavailable}
     return output();
     """#

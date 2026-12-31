@@ -147,14 +147,18 @@ import UIKit
             return state != .idle &&
                 ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 0 : ForegroundPolicy.delay(state))
         }.sorted {
-            if $0.isTransit != $1.isTransit { return $0.isTransit }
+            if $0.isPending != $1.isPending { return $0.isPending }
             return UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid) <
             UserDefaults.standard.double(forKey: "native.subscription.at." + $1.uuid)
         }
         var updated = 0
         var queried = false
         var fresh = false
-        for parcel in candidates.prefix(3) {
+        // Candidates already rotate by last attempt, including failed lookups.
+        let batch = SyncBatch.select(candidates, limit: force ? 6 : 3, round: 0) {
+            $0.isPending ? 0 : 1
+        }
+        for parcel in batch {
             guard !Task.isCancelled, let mail = parcel.mailNo else { break }
             let key = "native.subscription.at." + parcel.uuid
             guard UIApplication.shared.applicationState == .active, force || RefreshPolicy.mode != .manual else { break }
@@ -209,7 +213,7 @@ import UIKit
             defer { SyncProgress.shared.advance() }
             do {
                 let result = try await NativeParcelSync.run(job.platform, force: force, accountID: job.account)
-                SyncProgress.shared.outcome(true)
+                SyncProgress.shared.outcome(result.errors.isEmpty)
                 reports.append(job.name + " · " + result.description)
             } catch let skip as NativeSyncDeferred {
                 if force { reports.append(job.name + " · " + skip.reason) }
@@ -223,7 +227,7 @@ import UIKit
     }
 
     private static func performRefresh(force: Bool) async -> [String] {
-        let subscriptions = await refreshSubscriptions(force: force)
+        async let subscriptions = refreshSubscriptions(force: force)
         var lanes = [[Job](), [Job]()]
         let defaults = UserDefaults.standard
         for id in NativeParcelSync.platforms {
@@ -255,10 +259,11 @@ import UIKit
         let (firstReports, secondReports) = await (first, second)
         var reports = firstReports + secondReports
         guard UIApplication.shared.applicationState == .active, force || RefreshPolicy.mode != .manual else { return reports }
-        if subscriptions > 0 { reports.append("已更新订阅物流 \(subscriptions) 件") }
+        let subscriptionCount = await subscriptions
+        if subscriptionCount > 0 { reports.append("已更新订阅物流 \(subscriptionCount) 件") }
         if force || !reports.isEmpty {
             ParcelBackgroundRefresh.scheduleNext()
-            ParcelRunLog.record("前台同步", "原生查询结束，账号 \(left.count + right.count) 个，订阅更新 \(subscriptions) 件")
+            ParcelRunLog.record("前台同步", "原生查询结束，账号 \(left.count + right.count) 个，订阅更新 \(subscriptionCount) 件")
         }
         return reports
     }
