@@ -342,7 +342,33 @@ enum SyncJSON {
 
 @MainActor enum NativeParcelSync {
     static let platforms = ["pdd", "cainiao", "fengchao", "mi"]
-    // Throttle user-triggered refreshes too: no bursts into private endpoints.
+    @TaskLocal static var backgroundDiscovery = false
+
+    static func discover(_ platform: String, account: String) async throws {
+        let kind = platform == "cainiao" ? "taobao" : platform
+        let generation = ParcelAccounts.syncGeneration(account)
+        let key = platform + "|" + account
+        func allowed() -> Bool {
+            guard ParcelBackgroundRefresh.enabled, ParcelAccounts.canSync(kind, accountID: account),
+                  generation == ParcelAccounts.syncGeneration(account) else { return false }
+            if platform == "pdd" { return PddAccountProtection.webAccessAllowed && !PddSessionVault.token(for: account).isEmpty }
+            return platform == "cainiao" && (UserDefaults.standard.object(forKey: "native.platform.enabled.cainiao") as? Bool) != false
+        }
+        guard allowed(), activeJobs.insert(key).inserted else { throw NativeSyncDeferred(reason: "跳过后台查询") }
+        defer { activeJobs.remove(key) }
+        let rows = try await $backgroundDiscovery.withValue(true) {
+            if platform == "pdd" { return try await pddPackages(accountID: account, listOnly: true) }
+            var warnings: [String] = []
+            return try await cainiaoPackages(accountID: account, manual: false, warnings: &warnings, listOnly: true)
+        }
+        try Task.checkCancellation()
+        guard allowed() else { throw CancellationError() }
+        let baseline = UserDefaults.standard.bool(forKey: "native.sync.baseline." + platform + "." + account)
+        _ = merge(rows, notifyNewArrival: baseline)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.bg.list." + key)
+        ParcelRunLog.record(platform, "后台列表读取完成，取得 \(rows.count) 件")
+    }
+
     static let minGap: TimeInterval = 30
     private static var activeJobs = Set<String>()
 
@@ -1113,9 +1139,14 @@ enum SyncJSON {
         let firstPdd = source != "taobao" && source != "cainiao"
         var best: NativeTrackLookup?
         var bestDate: Date?
+        var pickup = ""
+        var scans: [TrackNode] = []
+        var contributors: [(String, String, Int)] = []
         for platform in (firstPdd ? ["pdd", "taobao"] : ["taobao", "pdd"]) {
             for id in (platform == "pdd" ? pdd : taobao).prefix(3) {
                 guard !Task.isCancelled else { return nil }
+                if platform == "taobao" && UserDefaults.standard.object(forKey: "native.platform.enabled.cainiao") as? Bool == false { continue }
+                let generation = ParcelAccounts.syncGeneration(id)
                 let result: NativeTrackLookup
                 if platform == "pdd" {
                     let ref = pddLookups[id]
@@ -1149,12 +1180,13 @@ enum SyncJSON {
                         latest: detail.status.isEmpty ? (detail.nodes.first?.text ?? "") : detail.status,
                         nodes: detail.nodes, summaryStatus: detail.summaryStatus, provider: "菜鸟")
                 }
-                guard ParcelAccounts.canSync(platform, accountID: id) else { continue }
+                guard ParcelAccounts.canSync(platform, accountID: id), generation == ParcelAccounts.syncGeneration(id) else { continue }
+                contributors.append((platform, id, generation))
                 let date = TrackMerge.latest(result.nodes).flatMap { TrackMerge.date($0.time) }
-                // An unchanged scan from one account must not hide newer scans from another.
-                if !result.nodes.isEmpty, newerThan == nil || (date ?? .distantPast) > (newerThan ?? .distantPast) {
-                    return result
-                }
+                if !result.pickupCode.isEmpty && pickup.isEmpty { pickup = result.pickupCode }
+                scans.append(contentsOf: result.nodes)
+                // An unscoped manual search must not fan out after a useful hit.
+                if accountIDs.isEmpty && !result.nodes.isEmpty && (date ?? .distantPast) >= (newerThan ?? .distantPast) { return result }
                 if best == nil || (best?.nodes.isEmpty == true && !result.nodes.isEmpty) ||
                     (date ?? .distantPast) > (bestDate ?? .distantPast) {
                     best = result
@@ -1162,6 +1194,17 @@ enum SyncJSON {
                 }
             }
         }
-        return best
+        guard var combined = best, !Task.isCancelled,
+              contributors.allSatisfy({ ParcelAccounts.canSync($0.0, accountID: $0.1) &&
+                  ParcelAccounts.syncGeneration($0.1) == $0.2 }) else { return nil }
+        combined.nodes = TrackMerge.ordered(scans)
+        let latest = combined.nodes.first
+        let state = Parcel.trackingStatus(latest?.text ?? combined.latest, reported: latest?.status, summary: combined.summaryStatus)
+        if state == .picked || state == .signed || state == .delivered {
+            combined.pickupCode = ""
+        } else if combined.pickupCode.isEmpty && state == .pending {
+            combined.pickupCode = pickup
+        }
+        return combined
     }
 }

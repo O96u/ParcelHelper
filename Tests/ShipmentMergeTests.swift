@@ -7,6 +7,7 @@ import Foundation
     var snapshot = Snapshot()
 }
 enum ParcelAccounts {
+    static func syncGeneration(_ id: String) -> Int { 0 }
     static func canSync(_ platform: String, accountID: String) -> Bool {
         platform == "pdd" ? ["buyer", "friend"].contains(accountID) : accountID == "shop"
     }
@@ -130,6 +131,12 @@ enum ParcelRunLog {
         Sync.response = ["data": ["shipping": ["trackingNumber": mail, "traceList": [
             ["timestamp": now, "content": "已签收"]
         ]]]]
+        Sync.calls = []
+        let preview = try await Sync.pddPackages(accountID: "friend", listOnly: true)
+        precondition(preview.first?.code == "12-34" && Sync.calls.isEmpty)
+        Sync.pages = [["packages": packages, "totalPage": 2]]
+        let listing = try await Sync.cainiaoPackages(accountID: "shop", manual: false, warnings: &warnings, listOnly: true)
+        precondition(listing.count == packages.count && Sync.calls.isEmpty)
         let rows = try await Sync.pddPackages(accountID: "friend")
         let station = rows[0]
         precondition(station.code == "12-34" && station.tracks.count == 1)
@@ -161,8 +168,13 @@ enum ParcelRunLog {
             let detail = await Sync.lookupShipment(mail, source: saved.source, accountIDs: saved.trackingAccountIDs,
                                                    pddLookups: saved.pddLookups)
             precondition(detail?.nodes.count == 1)
-            precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2"]))
+            precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2", "friend:station1"]))
         }
+        Sync.primary = ["data": ["result": ["mailNo": mail, "detailList": [["desc": "快件已发往上海", "time": "2025-01-01 12:00:00"]]]]]
+        let joined = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer","shop"],
+            pddLookups: ["buyer": PddStationReference(orderSN: "order2", sourceType: "", hasPickupCode: false)])
+        precondition(joined?.nodes.count == 2 && joined?.nodes.first?.text == "已签收")
+        Sync.primary = [:]
         var other = station
         other.mailNo = "SF999999999"
         Sync.merge([other])

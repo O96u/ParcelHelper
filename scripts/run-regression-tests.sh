@@ -21,6 +21,13 @@ run_swift() {
   sed -n '/^enum DouyinMallSession {/,/^}/p' App/ShopOrderReader.swift
 } > "$work/mall.swift"
 run_swift douyin-mall "$work/mall.swift" Tests/DouyinMallSessionTests.swift
+{
+  echo 'import Foundation'
+  echo 'extension NativeParcelSync {'
+  sed -n '/@TaskLocal static var backgroundDiscovery/,/^    }/p' App/NativePlatformSync.swift
+  echo '}'
+} > "$work/background.swift"
+run_swift background "$work/background.swift" Tests/BackgroundDiscoveryTests.swift
 run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
 # Compile the platform-independent portions with synthetic transport and store.
 {

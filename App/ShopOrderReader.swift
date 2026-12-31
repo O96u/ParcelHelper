@@ -90,12 +90,14 @@ struct ShopOrderReader: UIViewRepresentable {
         let error: String?
         let cursor: Int
         let diagnostic: String?
+        let renew: Bool
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
         let reader: ShopOrderReader
         var finished = false
         private var reading = false
+        private var renewed = false
         private let generation: Int
         private var readCount = 0
         init(_ reader: ShopOrderReader) {
@@ -264,6 +266,13 @@ struct ShopOrderReader: UIViewRepresentable {
                 }
                 let parcels = self.parcels(output.rows)
                 guard self.current else { return }
+                if output.renew && !self.renewed && parcels.isEmpty && UIApplication.shared.applicationState == .active {
+                    self.renewed = true
+                    self.reading = false
+                    ParcelRunLog.record(platform, "订单会话未获确认，刷新当前账号官方页面后重试一次")
+                    if view.reloadFromOrigin() == nil { self.end([], output.error) }
+                    return
+                }
                 UserDefaults.standard.set(output.cursor, forKey: key)
                 self.end(parcels, output.error)
             }
@@ -282,7 +291,9 @@ struct ShopOrderReader: UIViewRepresentable {
     const challenge='请在账号页完成平台安全验证';
     const failure=()=>reason==='访问受限'?limited:reason==='需要验证'?challenge:stop;
     let webCount=0,nativeCount=0,http='-',business='-',stage='页面校验',reason='正常';
-    const output = () => JSON.stringify({rows, cursor, error:error===stop?failure():error,diagnostic:platform==='douyin'?
+    const output = () => JSON.stringify({rows, cursor,
+      renew:error===stop&&rows.length===0&&['未获登录授权','订单接口未认可登录','会话过期'].includes(reason),
+      error:error===stop?failure():error,diagnostic:platform==='douyin'?
       stage+'，HTTP '+http+'，业务码 '+business+'，网页请求 '+webCount+' 次，原生请求 '+nativeCount+' 次，识别订单 '+orders.size+' 笔，有效运单 '+rows.length+' 件，'+reason:undefined});
     const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
     const list = x => Array.isArray(x) ? x : [];
@@ -379,7 +390,7 @@ struct ShopOrderReader: UIViewRepresentable {
           body:JSON.stringify({portal:2,country:'CN',lang:'zh_CN',...params})});
         const result=String(data.resultCode??data.code??'0');
         if(result==='200917'&&!attempt)continue;
-        if(result==='200916'||result==='200917')throw stop;
+        if(result==='200916'||result==='200917'){reason='会话过期';throw stop}
         if(!/^(0+|200)$/.test(result))throw unavailable;
         return data.data??data;
       }

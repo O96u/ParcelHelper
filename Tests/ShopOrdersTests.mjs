@@ -181,6 +181,7 @@ for(const status of [401,403,429]){
   let attempts=0;
   const failed=await run('douyin',()=>null,0,undefined,'',async()=>{attempts++;return {status,raw:''}},true);
   assert.equal(attempts,1);
+  assert.equal(failed.renew,status===401);
   assert.equal(failed.calls.length,0);
   assert.ok(failed.error);
   if(status!==401)assert.match(failed.error,/平台限制访问/);
@@ -211,3 +212,8 @@ assert.deepEqual([3,2,0].map(tab=>tabs.filter(t=>t===tab).length),[8,8,4]);
 assert.ok(result.rows.some(r=>r.id===second));
 assert.match((await manualRun('douyin',()=>({code:403,msg:'安全验证'}))).error,/完成平台安全验证/);
 console.log('PASS: manual pagination, account priorities, split checkpoints, resume and partial throttling');
+
+assert.equal((await manualRun('vmall',()=>({resultCode:200916}))).renew,true);
+assert.equal((await manualRun('douyin',()=>({code:403,msg:'安全验证'}))).renew,false);
+assert.equal((await manualRun('mistore',()=>({data:{list:[]}}))).renew,false);
+console.log('PASS: session recovery only for unconfirmed login, never on challenge or valid empty list');

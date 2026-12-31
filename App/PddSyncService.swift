@@ -66,14 +66,15 @@ import WebKit
             throw NativeSyncError.unavailable("拼多多包裹同步已暂停，可在账号授权页开启。")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "pdd")
+        let generation = ParcelAccounts.syncGeneration(selected)
         let cooldown = ProviderCooldown("pdd", selected)
         try cooldown.check()
         // Pinduoduo serves its H5 on both yangkeduo.com and pinduoduo.net.
         // A newly authorized small account may only have cookies from the
         // latter. Keep cookies strictly within the selected WebKit profile.
-        let oldCookies = await WebCookieRequest.cookies(domain: "yangkeduo.com",
+        let oldCookies: [HTTPCookie] = backgroundDiscovery ? [] : await WebCookieRequest.cookies(domain: "yangkeduo.com",
                                                          accountID: selected)
-        let modernCookies = await WebCookieRequest.cookies(domain: "pinduoduo.net",
+        let modernCookies: [HTTPCookie] = backgroundDiscovery ? [] : await WebCookieRequest.cookies(domain: "pinduoduo.net",
                                                             accountID: selected)
         var cookieNames = Set<String>()
         let cookies = (modernCookies + oldCookies).filter {
@@ -106,10 +107,16 @@ import WebKit
             throw NativeSyncError.unavailable(SyncJSON.str(json["error_msg"]).isEmpty ?
                 "拼多多接口错误 \(code)" : SyncJSON.str(json["error_msg"]))
         }
+        guard generation == ParcelAccounts.syncGeneration(selected), ParcelAccounts.canSync("pdd", accountID: selected),
+              PddAccountProtection.webAccessAllowed else { throw CancellationError() }
+        if !backgroundDiscovery, !token.isEmpty, token != PddSessionVault.token(for: selected),
+           json["success"] as? Bool == true {
+            PddSessionVault.save(token, for: selected)
+        }
         return json
     }
 
-    static func pddPackages(accountID: String, manual: Bool = false) async throws -> [NativeSyncParcel] {
+    static func pddPackages(accountID: String, manual: Bool = false, listOnly: Bool = false) async throws -> [NativeSyncParcel] {
         let json = try await pddJSON("/api/express_trackbox/station/package",
                                      body: ["entry_source": "9", "dynamic_qrcode": false,
                                             "install_token": "", "dp_source": "", "redirect_app": false], accountID: accountID)
@@ -131,7 +138,7 @@ import WebKit
         }
         let candidates = groups.flatMap(activeItems)
         let count = candidates.count
-        let limit = manual ? 12 : 6
+        let limit = listOnly ? 0 : (manual ? 12 : 6)
         var index = 0
         let byOrder = Dictionary(grouping: candidates) { SyncJSON.first($0, ["order_sn", "orderSn"]) }
         let existing = ParcelStore.shared.snapshot.parcels
@@ -229,6 +236,7 @@ import WebKit
         }
         let coded = output.filter { !$0.code.isEmpty }.count
         ParcelRunLog.record("拼多多", "原生驿站列表 \(count) 件，有码 \(coded) 件")
+        if listOnly { return output }
         if count > limit { UserDefaults.standard.set((start + limit) % count, forKey: cursorKey) }
         // Collected parcels may drop out of the station list. Recheck their
         // waybills through the same authorized account and keep the work bounded.

@@ -9,6 +9,7 @@ import CryptoKit
             throw NativeSyncError.badResponse("请求参数编码失败")
         }
         let selected = accountID ?? ParcelAccounts.activeID(for: "taobao")
+        let generation = ParcelAccounts.syncGeneration(selected)
         let cooldown = ProviderCooldown("cainiao", selected)
         try cooldown.check()
         let gateway = URL(string: "https://h5api.m.taobao.com/h5/\(api.lowercased())/1.0/")!
@@ -96,6 +97,7 @@ import CryptoKit
             let rotated = HTTPCookie.cookies(withResponseHeaderFields: headerFields,
                                               for: gateway)
             for cookie in rotated {
+                guard generation == ParcelAccounts.syncGeneration(selected), ParcelAccounts.canSync("taobao", accountID: selected) else { throw CancellationError() }
                 let domain = cookie.domain.lowercased()
                     .trimmingCharacters(in: CharacterSet(charactersIn: "."))
                 guard domain == "taobao.com" || domain.hasSuffix(".taobao.com") else { continue }
@@ -106,6 +108,7 @@ import CryptoKit
                 .value.components(separatedBy: "_").first ?? ""
             trace("网关续期响应：下发 Cookie \(rotated.count) 项，签名令牌\(newer.isEmpty ? "缺失" : newer == token ? "未变化" : "已更新")")
             if newer.isEmpty || newer == token {
+                if backgroundDiscovery { break }
                 trace("尝试现有 WebKit 网关续期")
                 // Bootstrap a fresh H5 token without ever displaying a login
                 // form. Never clear the user's persistent authorization data.
@@ -124,7 +127,7 @@ import CryptoKit
         throw NativeSyncError.unavailable("菜鸟 MTOP 请求失败：\(lastFailure)")
     }
 
-    static func cainiaoPackages(accountID: String, manual: Bool, warnings: inout [String]) async throws -> [NativeSyncParcel] {
+    static func cainiaoPackages(accountID: String, manual: Bool, warnings: inout [String], listOnly: Bool = false) async throws -> [NativeSyncParcel] {
         var out: [NativeSyncParcel] = []
         let api = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList"
         var seen = Set<String>()
@@ -233,6 +236,7 @@ import CryptoKit
                     out.append(parcel)
                 }
             }
+            if listOnly { break }
             let total = Int(SyncJSON.str(body["totalPage"])) ?? 1
             if !entries.isEmpty && seen.count == previousCount && !entries.contains(where: { cainiaoCancelled($0) }) {
                 if out.isEmpty { throw NativeSyncError.badResponse("菜鸟列表未识别到运单号") }
@@ -242,6 +246,7 @@ import CryptoKit
             if page >= total || entries.isEmpty { break }
             if page == 10 { warnings.append("包裹列表超过本轮查询上限") }
         }
+        if listOnly { return out }
         let completeList = warnings.isEmpty
         let existing = ParcelStore.shared.snapshot.parcels.filter { parcel in
             let accounts = parcel.linkedAccounts ?? []

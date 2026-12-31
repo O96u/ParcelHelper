@@ -251,6 +251,22 @@ private final class ParcelBGTaskCompletion {
     }
     private static let enabledKey = "native.bg.refresh.enabled"
     static var enabled: Bool { RefreshPolicy.mode != .manual && (UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true) }
+    private static var listAccounts: [(platform: String, account: String)] {
+        var result: [(String, String)] = []
+        let defaults = UserDefaults.standard
+        if PddAccountProtection.webAccessAllowed {
+            for profile in ParcelAccounts.accounts(for: "pdd") where !PddSessionVault.token(for: profile.id).isEmpty {
+                result.append(("pdd", profile.id))
+            }
+        }
+        if defaults.object(forKey: "native.platform.enabled.cainiao") as? Bool != false {
+            for profile in ParcelAccounts.accounts(for: "taobao") where defaults.bool(forKey: "native.sync.baseline.cainiao." + profile.id) {
+                result.append(("cainiao", profile.id))
+            }
+        }
+        return result
+    }
+
     static func cancelScheduled() {
         if !identifier.isEmpty { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier) }
         UserDefaults.standard.removeObject(forKey: nextScheduledKey)
@@ -299,7 +315,7 @@ private final class ParcelBGTaskCompletion {
             if state.rawValue < activity.rawValue { activity = state }
             if activity == .dispatch { break }
         }
-        let discovery = NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
+        let discovery = !listAccounts.isEmpty || NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
             NativeFengchao.hasSession(for: $0.id)
         }
         let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled
@@ -470,26 +486,41 @@ private final class ParcelBGTaskCompletion {
            }) {
             jobs.append(("waybill", nil))
         }
+        let defaults = UserDefaults.standard
+        for (platform, account) in listAccounts {
+            let suffix = platform + "." + account
+            let last = max(defaults.double(forKey: "native.sync.at." + suffix),
+                           defaults.double(forKey: "native.bg.list." + platform + "|" + account))
+            if now - last >= 1800 && now >= defaults.double(forKey: "native.sync.retryAfter." + suffix) &&
+                !ProviderCooldown(platform, account).active {
+                jobs.append((platform, account))
+            }
+        }
         guard !jobs.isEmpty else {
             UserDefaults.standard.set("无到期任务，正常跳过", forKey: "native.bg.refresh.lastResult")
             ParcelRunLog.record("后台刷新", "没有到期的可查询任务")
             return true
         }
-        let key = "native.bg.refresh.jobCursor"
-        let cursor = max(0, UserDefaults.standard.integer(forKey: key)) % jobs.count
-        let rotated = Array(jobs.dropFirst(cursor)) + Array(jobs.prefix(cursor))
+        func attemptKey(_ job: (platform: String, account: String?)) -> String {
+            "native.bg.lastAttempt." + job.platform + "|" + (job.account ?? "")
+        }
+        let rotated = jobs.sorted { defaults.double(forKey: attemptKey($0)) < defaults.double(forKey: attemptKey($1)) }
         var attempted = 0, succeeded = 0, failed = 0
         for job in rotated.prefix(2) {
             guard enabled, !Task.isCancelled, Date() < deadline else { break }
             attempted += 1
-            UserDefaults.standard.set((cursor + attempted) % jobs.count, forKey: key)
+            defaults.set(Date().timeIntervalSince1970, forKey: attemptKey(job))
             if job.platform == "waybill" {
                 if let result = await refreshOneExistingWaybill() {
                     if result { succeeded += 1 } else { failed += 1 }
                 }
             } else {
                 do {
-                    _ = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                    if let account = job.account, job.platform == "pdd" || job.platform == "cainiao" {
+                        try await NativeParcelSync.discover(job.platform, account: account)
+                    } else {
+                        _ = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                    }
                     succeeded += 1
                 } catch is NativeSyncDeferred { continue }
                 catch { failed += 1 }

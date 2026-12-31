@@ -30,6 +30,13 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         let sources = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
         for source in sources {
             AccountQueryState.waiting.save(source, account)
+            // Clear stale authentication backoff, preserving the provider's hard cooldown.
+            let suffix = source + "." + account
+            for key in ["native.sync.retryAfter." + suffix, "native.sync.failures." + suffix,
+                        "native.web.retry." + suffix + ".after", "native.web.retry." + suffix + ".failures",
+                        "native.web.autosync.at." + suffix, "native.bg.list." + source + "|" + account] {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
             for prefix in ["native.sync.result.", "native.sync.success.", "native.shop.cursor.", "native.web.orderCursor."] {
                 UserDefaults.standard.removeObject(forKey: prefix + source + "." + account)
             }

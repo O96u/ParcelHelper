@@ -140,7 +140,10 @@ import UIKit
                     ParcelAccounts.canSync("pdd", accountID: id) &&
                     UserDefaults.standard.double(forKey: "native.sync.retryAfter.pdd." + id) <= Date().timeIntervalSince1970
                 }
-            guard !(parcel.mailNo ?? "").isEmpty, stalePdd ||
+            let linked = parcel.trackingAccountIDs
+            let enrich = linked.count > 1 && (force || parcel.needsRouteRefresh()) &&
+                linked.contains { ParcelAccounts.canSync("taobao", accountID: $0) || ParcelAccounts.canSync("pdd", accountID: $0) }
+            guard !(parcel.mailNo ?? "").isEmpty, enrich || stalePdd ||
                   ["clipboard", "kdniao", "kuaidi100", "public", "publictracking", "manual", ""].contains(source) ||
                   (source == "jd" && fallbackAvailable) else { return false }
             let state = ForegroundPolicy.activity(parcel)
@@ -173,6 +176,10 @@ import UIKit
                 }) else { continue }
                 let previous = current
                 TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
+                if current.isPending && current.displayCode.isEmpty && !found.pickupCode.isEmpty {
+                    current.code = found.pickupCode
+                    current.codes = Array(([found.pickupCode] + current.codes).prefix(3))
+                }
                 if !found.company.isEmpty { current.trackCompany = found.company }
                 if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
                 if !found.isCached {
