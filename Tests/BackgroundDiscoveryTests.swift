@@ -9,6 +9,13 @@ enum ParcelAccounts {
   static func canSync(_ kind: String, accountID: String) -> Bool { accountID == "fixture" }
 }
 enum ParcelRunLog { static func record(_ platform: String, _ text: String) {} }
+@MainActor enum CarrierTransport {
+  static func receive(_ platform: String, account: String, pages: Int, warnings: inout [String], listOnly: Bool) async throws -> [Int] {
+    precondition(pages == 1 && listOnly && NativeParcelSync.backgroundDiscovery)
+    if platform == "sf" { warnings.append("partial") }
+    return [platform == "sf" ? 3 : 4]
+  }
+}
 @MainActor enum NativeParcelSync {
   static var activeJobs = Set<String>()
   static func pddPackages(accountID: String, listOnly: Bool) async throws -> [Int] {
@@ -33,12 +40,13 @@ enum ParcelRunLog { static func record(_ platform: String, _ text: String) {} }
       try await NativeParcelSync.discover("pdd", account: "removed")
       preconditionFailure("removed account ran")
     } catch is NativeSyncDeferred {}
-    for provider in ["pdd", "cainiao"] {
-      try await NativeParcelSync.discover(provider, account: "fixture")
+    for provider in ["pdd", "cainiao", "sf", "jdexpress"] {
+      let complete = try await NativeParcelSync.discover(provider, account: "fixture")
+      precondition(complete == (provider != "sf"))
       precondition(!NativeParcelSync.backgroundDiscovery && NativeParcelSync.activeJobs.isEmpty)
       UserDefaults.standard.removeObject(forKey: "native.bg.list." + provider + "|fixture")
     }
-    precondition(NativeParcelSync.seen == [1, 2])
+    precondition(NativeParcelSync.seen == [1, 2, 3, 4])
     print("PASS: background list mode and task isolation")
   }
 }

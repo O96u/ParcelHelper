@@ -37,6 +37,19 @@ struct DouyinMallSessionTests {
         precondition(restored.restore(account: "one", destination: list, consent: true, now: now.addingTimeInterval(7 * 86400)).isEmpty)
         let short = DouyinMallSession.Snapshot(account: "one", cookies: [cookie("sessionid", expires: now.addingTimeInterval(60))])
         precondition(short.restore(account: "one", destination: list, consent: true, now: tomorrow).isEmpty)
+        let live = [cookie("sessionid")]
+        let full = live + [cookie("sid_guard")]
+        precondition(DouyinMallSession.backup(live: live, saved: full).count == 2)
+        precondition(DouyinMallSession.backup(live: full, saved: full).isEmpty)
+        let otherID = HTTPCookie(properties: [.name:"sessionid", .domain:".douyin.com", .path:"/", .value:"other"])!
+        precondition(DouyinMallSession.backup(live: [otherID], saved: full).isEmpty)
+        precondition(DouyinMallSession.rejected(200, "250000002", ""))
+        precondition(!DouyinMallSession.rejected(401, "401", "需要安全验证"))
+        precondition(!DouyinMallSession.rejected(429, nil, ""))
+        let rotated = DouyinMallSession.refreshed(live, response:[otherID,cookie("analytics")])
+        precondition(rotated.count == 1 && rotated.first?.value == "other")
+        precondition(DouyinMallSession.refreshed(live, response:[cookie("sessionid", expires:.distantPast)]).isEmpty)
+        print("PASS: same-account retry, rotation, expiry and challenge handling")
         print("PASS: overnight restoration, expiry and account isolation")
         print("PASS: per-account Douyin consent, restricted destinations and minimal session fields")
     }

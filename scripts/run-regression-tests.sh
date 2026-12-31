@@ -49,7 +49,7 @@ run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
   echo 'import FoundationNetworking'
   echo '#endif'
   echo 'extension NativeTracking {'
-  sed -n '/static func lookup(_ mailRaw:/,/^    }/p' App/NativeTracking.swift
+  sed -n '/private struct LookupKey:/,/private static func performLookup(/p; /private static func performLookup(/,/^    }/{ /private static func performLookup(/!p; }' App/NativeTracking.swift
   echo '}'
   sed -n '/^@MainActor enum CarrierTransport {/,/^}/p' App/NativePlatformSync.swift |
     sed '/let config = URLSessionConfiguration.ephemeral/,/let (data, response) = try await session.data/c\

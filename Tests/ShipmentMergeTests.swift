@@ -67,7 +67,6 @@ enum PddSingleOrderReader {
     }
 }
 @MainActor enum NativeTracking {
-    static var activeWaybills = Set<String>()
     static var history: [String] = []
     static func remember(_ mail: String) { history.append(mail) }
     static let isConfigured = false
@@ -80,6 +79,8 @@ enum PddSingleOrderReader {
     }
 }
 @MainActor enum WebCookieRequest {
+    static func applyRotation(_ updates: [HTTPCookie], sent: [HTTPCookie], url: URL, account: String,
+                              platform: String, generation: Int) async throws { precondition(updates.isEmpty) }
     static func mtopCookies(for url: URL, accountID: String) async -> [HTTPCookie] {
         let jd = url.host == "lop-proxy.jd.com"
         precondition(accountID == (jd ? "jd-owner" : "sf-owner"))
@@ -87,21 +88,34 @@ enum PddSingleOrderReader {
                                         .domain: url.host!, .path: "/"])!]
     }
 }
+@MainActor enum SFRouteAuthorization {
+    static var enabled = false
+    static func configured(_ account: String) -> Bool { enabled }
+    static func sign(_ req: inout URLRequest, account: String) throws {
+        precondition(account == "sf-owner" && enabled)
+        req.setValue("fixture", forHTTPHeaderField:"sign")
+    }
+}
 @MainActor enum SFRoutePage {
+    static var count = 0
+    static var delay = false
     static var input: [String: Any] = [:]
     static var output: [String: Any] = [:]
     static func query(account: String, body: [String: Any]) async throws -> CarrierFeed.Object {
         precondition(account == "sf-owner")
+        count += 1
+        if delay { try await Task.sleep(for: .milliseconds(80)) }
         input = body
         return output
     }
 }
 @MainActor enum FixtureTransport {
     static var requests: [URLRequest] = []
+    static var pages: [[String: Any]] = []
     static var response: [String: Any] = [:]
     static func data(for request: URLRequest) throws -> (Data, URLResponse) {
         requests.append(request)
-        return (try JSONSerialization.data(withJSONObject: response),
+        return (try JSONSerialization.data(withJSONObject: pages.isEmpty ? response : pages.removeFirst()),
                 HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
@@ -135,6 +149,13 @@ enum PddSingleOrderReader {
             ["id":"SF123456789","routes":[["remark":"<b>已揽收</b>","scanDateTime":"2026-01-02"]]]]]]
         let directSF = try CarrierFeed.traces(sfTrace, platform:"sf",mail:"SF123456789")
         precondition(directSF.map(\.text) == ["已揽收"])
+        func sfCookie(_ token: String, host: String = "www.sf-express.com") -> HTTPCookie {
+            HTTPCookie(properties:[.domain:host,.name:"remember-me",.path:"/",.value:token])!
+        }
+        let original = [sfCookie("old")]
+        precondition(CarrierFeed.acceptRotation(sfCookie("new"), sent:original, current:original, platform:"sf"))
+        precondition(!CarrierFeed.acceptRotation(sfCookie("new"), sent:original, current:[sfCookie("newer")], platform:"sf"))
+        precondition(!CarrierFeed.acceptRotation(sfCookie("new",host:"example.org"), sent:original, current:original, platform:"sf"))
         print("PASS: JD Express and SF account lists, routing, hidden scans and waybill isolation")
         typealias Sync = NativeParcelSync
         FixtureTransport.response = jdTrace
@@ -145,7 +166,7 @@ enum PddSingleOrderReader {
         let args = try JSONSerialization.jsonObject(with: jdRequest.httpBody!) as! [[String: Any]]
         precondition(args.first?["phoneLast4"] as? String == "1234")
         SFRoutePage.output = sfTrace
-        let sfHit = try await NativeTracking.lookup("SF123456789", source: "sf", phone: "6789", accountIDs: ["sf-owner"], backgroundOnly: true)
+        let sfHit = try await NativeTracking.lookup("SF123456789", source: "sf", phone: "6789", accountIDs: ["sf-owner"], recordHistory: false)
         precondition(sfHit.provider == "顺丰速运" && sfHit.owner == "sf-owner")
         precondition(SFRoutePage.input["mobileLastFourDigits"] as? String == "6789")
         precondition(SFRoutePage.input["waybillNos"] as? [String] == ["SF123456789"])
@@ -155,21 +176,93 @@ enum PddSingleOrderReader {
         let batch = try await CarrierTransport.receive("sf", account:"sf-owner", pages:1, warnings:&sfWarnings)
         precondition(batch.first?.tracks.first?.text == "已揽收" && batch.last?.tracks.isEmpty == true)
         precondition(SFRoutePage.input["mobileLastFourDigits"] == nil)
+        precondition(!sfWarnings.isEmpty)
+        let callsBefore = SFRoutePage.count
+        _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+        precondition(SFRoutePage.count == callsBefore)
+        CarrierTransport.invalidate("sf-owner")
         SFRoutePage.output = ["code":0,"result":["unauthorizedWaybillNos":["SF123456789"]]]
+        do {
+            _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+            preconditionFailure("expected phone challenge")
+        } catch NativeSyncError.verify(let reason) { precondition(reason.contains("后四位")) }
         precondition(NativeTracking.history == ["JD123456789"])
         FixtureTransport.response = ["code": 0, "result": [:]]
         Sync.primary = ["data":["result":["mailNo":"SF123456789","detailList":[["desc":"已发往上海","time":"2026-01-05"]]]]]
+        let beforeBackground = SFRoutePage.count
         for background in [false,true] {
             let fallback = try await NativeTracking.lookup("SF123456789", source:"sf", accountIDs:["sf-owner"], backgroundOnly:background)
             precondition(fallback.provider == "菜鸟" && fallback.nodes.count == 1)
         }
+        precondition(SFRoutePage.count == beforeBackground + 1)
         precondition(FixtureTransport.requests.last?.url?.path.hasSuffix("/waybill/SF123456789/detail") == true)
+        SFRouteAuthorization.enabled = true
+        FixtureTransport.response = sfTrace
+        let signedHit = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], backgroundOnly:true)
+        let signedRequest = FixtureTransport.requests.last!
+        precondition(signedHit.provider == "顺丰速运" && signedRequest.httpMethod == "POST")
+        precondition(signedRequest.url?.path.hasSuffix("/waybillRoute/search") == true)
+        precondition(signedRequest.value(forHTTPHeaderField:"sign") == "fixture")
+        precondition(SFRoutePage.count == beforeBackground + 1)
+        SFRouteAuthorization.enabled = false
+        CarrierTransport.invalidate("sf-owner")
         Sync.calls = []
         Sync.primary = [:]
         FixtureTransport.response = ["code": 0, "result": ["waybillno":"SF123456789","waybillStatus":3]]
         let summary = try await NativeTracking.lookup("SF123456789", source:"sf", accountIDs:["sf-owner"], backgroundOnly:true)
         precondition(summary.latest == "派送中" && summary.nodes.isEmpty && summary.provider == "顺丰速运")
         Sync.calls = []
+        let page1: [String:Any] = ["code":0,"result":["totalPage":2,"data":[["waybillno":"SF111111111","waybillStatus":4]]]]
+        let page2: [String:Any] = ["code":0,"result":["totalPage":2,"data":[["waybillno":"SF123456789","waybillStatus":3]]]]
+        FixtureTransport.pages = [page1, page2]
+        var known = Parcel()
+        known.mailNo = "SF123456789"
+        known.source = "sf"
+        known.linkedAccounts = ["sf-owner"]
+        known.trackLatest = "派送中"
+        ParcelStore.shared.snapshot.parcels = [known]
+        SFRoutePage.output = sfTrace
+        var pageWarnings: [String] = []
+        let activeRows = try await CarrierTransport.receive("sf", account:"sf-owner", pages:3, warnings:&pageWarnings, coverActive:true)
+        precondition(activeRows.count == 2 && activeRows.last?.mailNo == known.mailNo)
+        precondition(pageWarnings.isEmpty && FixtureTransport.pages.isEmpty)
+        FixtureTransport.pages = [page1,page2]
+        let light = try await CarrierTransport.receive("sf", account:"sf-owner", pages:1, warnings:&pageWarnings, listOnly:true)
+        precondition(light.count == 1 && FixtureTransport.pages.count == 1)
+        FixtureTransport.pages = []
+        ParcelStore.shared.snapshot = Snapshot()
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.output = ["code":0, "result":["waybillRoutes":[["id":"SF123456789","routes":[["remark":"快件已到驿站，待取件","scanDateTime":"2026-01-05"]]]]]]
+        Sync.primary = ["data":["result":["mailNo":"SF123456789","status":"待取件","packageStation":["showPickupCode":"12-345"],"detailList":[["desc":"已到驿站，待取件","time":"2026-01-05"]]]]]
+        let enriched = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner","shop"], recordHistory:false)
+        precondition(enriched.pickupCode == "12-345" && enriched.nodes.count == 2)
+        Sync.primary = [:]
+        Sync.calls = []
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.delay = true
+        SFRoutePage.output = sfTrace
+        let callCount = SFRoutePage.count
+        let oldHistory = NativeTracking.history
+        async let auto = NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], recordHistory:false)
+        async let same = NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], recordHistory:false)
+        let concurrent = try await (auto, same)
+        precondition(concurrent.0.nodes == concurrent.1.nodes && SFRoutePage.count == callCount + 1)
+        precondition(NativeTracking.history == oldHistory)
+        SFRoutePage.delay = false
+        do {
+            _ = try await NativeTracking.lookup("SF123456789", accountIDs:["sf-owner"], newerThan:Date.distantFuture, recordHistory:false)
+            preconditionFailure("older route marked fresh")
+        } catch NativeSyncError.unavailable { }
+        CarrierTransport.invalidate("sf-owner")
+        SFRoutePage.output = ["code":0,"result":["restrictedWaybillNos":["SF123456789"]]]
+        let throttle = ProviderCooldown("sf","sf-owner")
+        defer { UserDefaults.standard.removeObject(forKey:throttle.key) }
+        do {
+            _ = try await CarrierTransport.sfRoutes(account:"sf-owner", numbers:["SF123456789"])
+            preconditionFailure("restricted route accepted")
+        } catch NativeSyncError.unavailable { precondition(throttle.active) }
+        UserDefaults.standard.removeObject(forKey:throttle.key)
+        print("PASS: SF batch reuse, challenge, signed transport selection, active pagination and lightweight background")
         print("PASS: manual, automatic and background carrier requests and Cainiao fallback without API keys")
 
         precondition(SyncJSON.cainiaoPickup(station: ["authCode": "need_sms", "show_pickup_code": "12-34"], feature: [:]) == "12-34")
@@ -354,6 +447,9 @@ enum PddSingleOrderReader {
         Sync.merge([cn])
         precondition(store.snapshot.parcels.isEmpty)
         cn.company = "测试快递"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.providerEvent = Date()
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.isTransit == true)
         precondition(!SyncJSON.emptyCainiaoDetail([:]))

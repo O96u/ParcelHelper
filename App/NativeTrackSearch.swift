@@ -234,6 +234,10 @@ struct NativeTrackSearchPage: View {
         if !r.company.isEmpty { item.trackCompany=r.company }
         if !r.shipperCode.isEmpty { item.shipperCode=r.shipperCode }
         TrackMerge.apply(to: &item, nodes: r.nodes, summary: r.latest, summaryStatus: r.summaryStatus)
+        if item.isPending, item.displayCode.isEmpty, !r.pickupCode.isEmpty, r.pickupCode != r.mailNo {
+            item.code = r.pickupCode
+            item.codes = Array(([r.pickupCode] + item.codes).prefix(3))
+        }
         if !r.receiverCity.isEmpty { item.receiverCity=r.receiverCity }
         if !r.receiverAddress.isEmpty { item.receiverAddress=r.receiverAddress }
         item.trackUpdatedAt=Date().timeIntervalSince1970*1000

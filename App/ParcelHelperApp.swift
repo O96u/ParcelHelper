@@ -381,7 +381,18 @@ private final class ParcelBGTaskCompletion {
         var watchdog: Task<Void, Never>?
         let work = Task { @MainActor in
             defer { running = false; watchdog?.cancel() }
-            let succeeded = await refreshEligibleAccounts()
+            // Cancel only the network phase. Keep the outer task alive to flush
+            // earlier successful jobs before the system watchdog fires.
+            let succeeded = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await refreshEligibleAccounts() }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(16))
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
             var persisted = false
             if !Task.isCancelled {
                 ParcelStore.shared.persist()
@@ -519,10 +530,9 @@ private final class ParcelBGTaskCompletion {
             "native.bg.lastAttempt." + job.platform + "|" + (job.account ?? "")
         }
         let rotated = jobs.sorted { defaults.double(forKey: attemptKey($0)) < defaults.double(forKey: attemptKey($1)) }
-        var attempted = 0, succeeded = 0, failed = 0
+        var succeeded = 0, failed = 0, partial = 0
         for job in rotated.prefix(2) {
             guard enabled, !Task.isCancelled, Date() < deadline else { break }
-            attempted += 1
             defaults.set(Date().timeIntervalSince1970, forKey: attemptKey(job))
             if job.platform == "waybill" {
                 if let result = await refreshOneExistingWaybill() {
@@ -530,19 +540,21 @@ private final class ParcelBGTaskCompletion {
                 }
             } else {
                 do {
-                    if let account = job.account, job.platform == "pdd" || job.platform == "cainiao" {
-                        try await NativeParcelSync.discover(job.platform, account: account)
+                    let complete: Bool
+                    if let account = job.account, ["pdd","cainiao","sf","jdexpress"].contains(job.platform) {
+                        complete = try await NativeParcelSync.discover(job.platform, account: account)
                     } else {
-                        _ = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                        let result = try await NativeParcelSync.run(job.platform, accountID: job.account)
+                        complete = result.errors.isEmpty
                     }
-                    succeeded += 1
+                    if complete { succeeded += 1 } else { partial += 1 }
                 } catch is NativeSyncDeferred { continue }
                 catch { failed += 1 }
             }
         }
-        let summary = "成功 \(succeeded) 项，失败 \(failed) 项，跳过 \(attempted - succeeded - failed) 项"
-        if !Task.isCancelled { UserDefaults.standard.set(summary, forKey: "native.bg.refresh.lastResult") }
+        let summary = "成功 \(succeeded) 项，部分完成 \(partial) 项，失败 \(failed) 项，跳过 \(jobs.count - succeeded - failed - partial) 项"
+        UserDefaults.standard.set(Task.isCancelled ? "查询中断，" + summary : summary, forKey: "native.bg.refresh.lastResult")
         ParcelRunLog.record("后台刷新", summary)
-        return !Task.isCancelled && failed == 0
+        return !Task.isCancelled && failed == 0 && partial == 0
     }
 }

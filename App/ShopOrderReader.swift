@@ -44,6 +44,36 @@ enum DouyinMallSession {
         }
     }
 
+    static func backup(live: [HTTPCookie], saved: [HTTPCookie]) -> [HTTPCookie] {
+        guard !saved.isEmpty else { return [] }
+        if live.isEmpty { return saved }
+        // Different session identifiers can represent a different user.
+        guard let id = live.first(where: { $0.name == "sessionid" })?.value,
+              saved.first(where: { $0.name == "sessionid" })?.value == id else { return [] }
+        let fields = Set(live.map { $0.name + "=" + $0.value })
+        return fields == Set(saved.map { $0.name + "=" + $0.value }) ? [] : saved
+    }
+
+    static func rejected(_ status: Int, _ code: String?, _ message: String) -> Bool {
+        guard status == 401 || status == 200, code != "403", code != "429",
+              !["安全验证", "验证码", "滑块", "人机验证", "频繁"].contains(where: message.contains) else { return false }
+        return status == 401 || ["401", "250000002", "10001010A"].contains(code ?? "") ||
+            message.contains("未登录") || message.contains("请重新登录")
+    }
+
+    static func refreshed(_ original: [HTTPCookie], response: [HTTPCookie]) -> [HTTPCookie] {
+        var result = original
+        for cookie in response where ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"].contains(cookie.name) && cookie.path == "/" {
+            result.removeAll { $0.name == cookie.name }
+            guard !cookie.value.isEmpty, (cookie.expiresDate ?? .distantFuture) > Date() else { continue }
+            var props: [HTTPCookiePropertyKey: Any] = [.domain: ".douyin.com", .path: "/", .secure: "TRUE",
+                .name: cookie.name, .value: cookie.value]
+            if let expiry = cookie.expiresDate { props[.expires] = expiry }
+            if let updated = HTTPCookie(properties: props) { result.append(updated) }
+        }
+        return authorizedCookies(result, destination: listURL, consent: true)
+    }
+
     static let listURL = "https://ec.ecombdapi.com/order/yata/orderListQuery"
     static func preference(_ account: String) -> String { "native.douyin.mallConsent." + account }
     static func enabled(_ account: String) -> Bool {
@@ -168,7 +198,11 @@ struct ShopOrderReader: UIViewRepresentable {
         private var renewed = false
         private let generation: Int
         private var readCount = 0
-        private var savedSession = false
+        private var verifiedCookies: [HTTPCookie] = []
+        private func savedCookiesForAccount(_ account: String, matching cookies: [HTTPCookie]) -> [HTTPCookie] {
+            let saved = DouyinSessionVault.load(account)
+            return Set(saved.map { $0.name + "=" + $0.value }) == Set(cookies.map { $0.name + "=" + $0.value }) ? saved : []
+        }
         init(_ reader: ShopOrderReader) {
             self.reader = reader
             self.generation = ParcelAccounts.syncGeneration(reader.accountID)
@@ -216,20 +250,19 @@ struct ShopOrderReader: UIViewRepresentable {
             Task { @MainActor in
                 let account = reader.accountID
                 let consent = DouyinMallSession.enabled(account)
-                let cookies: [HTTPCookie]
-                var restored = false
+                var cookies: [HTTPCookie]
+                var backup: [HTTPCookie] = []
                 if consent {
                     let page = URL(string: "https://www.douyin.com/")!
                     let saved = await WebCookieRequest.mtopCookies(for: page, accountID: account)
                     guard current, DouyinMallSession.enabled(account) else { replyHandler(nil, "cancelled"); return }
                     let live = DouyinMallSession.authorizedCookies(saved, destination: address, consent: consent)
-                    restored = live.isEmpty
-                    cookies = restored ? DouyinSessionVault.load(account, destination: address) : live
-                    if !restored && !savedSession {
-                        let previous = DouyinSessionVault.load(account)
-                        if previous.first(where: { $0.name == "sessionid" })?.value != live.first(where: { $0.name == "sessionid" })?.value {
-                            DouyinSessionVault.clear(account)
-                        }
+                    let savedCookies = DouyinSessionVault.load(account, destination: address)
+                    cookies = verifiedCookies.isEmpty ? live : verifiedCookies
+                    backup = DouyinMallSession.backup(live: cookies, saved: savedCookies)
+                    if cookies.isEmpty {
+                        cookies = backup
+                        backup = []
                     }
                     guard !cookies.isEmpty else { replyHandler(["status": 401, "raw": ""], nil); return }
                 } else {
@@ -260,23 +293,40 @@ struct ShopOrderReader: UIViewRepresentable {
                     configuration.urlCache = nil
                     let session = URLSession(configuration: configuration)
                     defer { session.invalidateAndCancel() }
-                    let (data, response) = try await session.data(for: request, delegate: ShopNoRedirect())
-                    guard current, consent == DouyinMallSession.enabled(account),
-                          let http = response as? HTTPURLResponse, http.url == url, data.count <= 8_000_000,
-                          let raw = String(data: data, encoding: .utf8) else { replyHandler(nil, "invalid response"); return }
-                    if consent {
-                        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                        let code = (object?["status_code"] ?? object?["code"] ?? object?["st"]).map { String(describing: $0) }
-                        if http.statusCode == 401 || ["401", "250000002", "10001010A"].contains(code ?? "") {
-                            DouyinSessionVault.clear(account)
-                            savedSession = false
-                        } else if listing, http.statusCode == 200, code == "0",
-                                  let payload = object?["data"], !(payload is NSNull), !restored, !savedSession {
-                            DouyinSessionVault.save(account, cookies: cookies)
-                            savedSession = true
+                    for attempt in 0...1 {
+                        let (data, response) = try await session.data(for: request, delegate: ShopNoRedirect())
+                        guard current, consent == DouyinMallSession.enabled(account),
+                              let http = response as? HTTPURLResponse, http.url == url, data.count <= 8_000_000,
+                              let raw = String(data: data, encoding: .utf8) else { replyHandler(nil, "invalid response"); return }
+                        if consent && listing {
+                            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                            let code = (object?["status_code"] ?? object?["code"] ?? object?["st"]).map { String(describing: $0) }
+                            let message = ["msg","status_msg","message"].compactMap { object?[$0] as? String }.joined()
+                            if DouyinMallSession.rejected(http.statusCode, code, object == nil ? String(raw.prefix(1500)) : message) {
+                                if attempt == 0 && !backup.isEmpty && !Task.isCancelled {
+                                    cookies = backup
+                                    request.setValue(HTTPCookie.requestHeaderFields(with: cookies)["Cookie"], forHTTPHeaderField: "Cookie")
+                                    ParcelRunLog.record("抖音", "使用同账号已验证会话重试一次")
+                                    continue
+                                }
+                                verifiedCookies = []
+                                if !savedCookiesForAccount(account, matching: cookies).isEmpty { DouyinSessionVault.clear(account) }
+                                AccountQueryState.expired.save("douyin", account)
+                            } else if http.statusCode == 200, code == "0",
+                                      let payload = object?["data"], !(payload is NSNull) {
+                                let headers = http.allHeaderFields as? [String: String] ?? [:]
+                                let updates = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+                                let fresh = DouyinMallSession.refreshed(cookies, response: updates)
+                                if fresh.isEmpty { DouyinSessionVault.clear(account) }
+                                else if verifiedCookies.isEmpty || !updates.isEmpty {
+                                    DouyinSessionVault.save(account, cookies: fresh)
+                                }
+                                verifiedCookies = fresh
+                            }
                         }
+                        replyHandler(["status": http.statusCode, "raw": raw], nil)
+                        return
                     }
-                    replyHandler(["status": http.statusCode, "raw": raw], nil)
                 } catch { replyHandler(nil, "network error") }
             }
         }
@@ -324,7 +374,8 @@ struct ShopOrderReader: UIViewRepresentable {
             let platform = reader.platform
             let host = platform == "vmall" ? "m.vmall.com" : platform == "mistore" ? "m.mi.com" : "www.douyin.com"
             guard let url = view.url, url.scheme == "https", url.host == host,
-                  url.port == nil || url.port == 443, !url.path.contains("login") else {
+                  url.port == nil || url.port == 443,
+                  !url.path.contains("login") || (platform == "douyin" && !DouyinSessionVault.load(reader.accountID).isEmpty) else {
                 end([], "请重新登录商城或完成安全验证")
                 return
             }
@@ -392,8 +443,10 @@ struct ShopOrderReader: UIViewRepresentable {
     const unavailable = hw ? '华为商城未返回可读取的订单，请稍后重试' : mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
     if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
       {reason="页面来源或登录验证未通过";error=stop;return output()}
-    if (/安全验证|滑块验证|访问过于频繁|请先登录/.test((document.body?.innerText||'').slice(0,1500)))
-      {reason=/访问过于频繁/.test(document.body.innerText)?'访问受限':/安全验证|滑块验证/.test(document.body.innerText)?'需要验证':'未获登录授权';error=stop;return output()}
+    const banner=(document.body?.innerText||'').slice(0,1500);
+    const nativeMall=platform==='douyin'&&typeof nativeFirst!=='undefined'&&nativeFirst===true&&window.webkit?.messageHandlers?.shopRead;
+    if (/安全验证|滑块验证|人机验证|访问过于频繁/.test(banner)||(!nativeMall&&/请先登录/.test(banner)))
+      {reason=/访问过于频繁/.test(banner)?'访问受限':/安全验证|滑块验证|人机验证/.test(banner)?'需要验证':'未获登录授权';error=stop;return output()}
 
     async function request(url, options={}) {
       const controller = new AbortController(), timer = setTimeout(()=>controller.abort(), 8000);
@@ -619,7 +672,8 @@ struct ShopOrderReader: UIViewRepresentable {
             if(Array.isArray(data.data)&&data.data.length===0)emptyList=true;
             dyOrders(data);
             next=nextPage(data);
-            if(!next||orders.size>=100)break;
+            if(!next)break;
+            if(orders.size>=100||page+1===maxPages){partial=true;break}
             const token=JSON.stringify(next.params);
             if(cursors.has(token)){partial=true;break}
             cursors.add(token);

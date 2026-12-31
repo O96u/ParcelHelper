@@ -114,7 +114,7 @@ struct DouyinImportView: View {
         Task {
             defer { importing = false }
             do {
-                let result = try await NativeTracking.lookup(mail)
+                let result = try await NativeTracking.lookup(mail, recordHistory: false)
                 if var saved = store.snapshot.parcels.first(where: {
                     $0.mailNo?.caseInsensitiveCompare(mail) == .orderedSame
                 }) {

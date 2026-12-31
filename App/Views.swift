@@ -1020,7 +1020,7 @@ struct ParcelDetail: View {
                 let latest=try await NativeTracking.lookup(mail,source:p.source ?? p.srcApp?.id,
                     shipperCode:p.shipperCode ?? "",phone:NativeTracking.phone(for: mail),
                     accountIDs: p.trackingAccountIDs, pddLookups: p.pddLookups,
-                    newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) }, bypassCache: manual, webParcel: p)
+                    newerThan:TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) }, bypassCache: manual, webParcel: p, recordHistory: false)
                 guard !Task.isCancelled, var current=store.snapshot.parcels.first(where:{
                     $0.uuid == parcelID && $0.mailNo == mail && ($0.linkedAccounts ?? []) == (p.linkedAccounts ?? [])
                 }) else {return}

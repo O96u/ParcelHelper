@@ -23,6 +23,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     }
     static func invalidateSync(_ accountID: String) {
         generations[accountID, default: 0] += 1
+        CarrierTransport.invalidate(accountID)
         NativeWebAutoSync.shared.cancelAccount(accountID)
     }
 
@@ -167,7 +168,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         let names: Set<String>
         switch kind {
         case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
-        case "sf": domain = "sf-express.com"; names = ["loginUser"]
+        case "sf": domain = "sf-express.com"; names = canSync("sf", accountID: accountID) ? ["loginUser","remember-me"] : ["loginUser"]
         case "jd": domain = "jd.com"; names = ["pt_key"]
         case "vmall": domain = "vmall.com"; names = ["euid"]
         case "mistore": domain = "mi.com"; names = ["serviceToken"]
@@ -197,6 +198,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         guard unlinking.insert(account.id).inserted else { return }
         defer { unlinking.remove(account.id) }
         invalidateSync(account.id)
+        if account.platform == "sf" { SFRouteAuthorization.clear(account.id) }
         if account.platform == "douyin" {
             DouyinSessionVault.clear(account.id)
             UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
@@ -678,6 +680,45 @@ private struct DouyinMallPermission: View {
     }
 }
 
+private struct SFRouteSettings: View {
+    let account: String
+    @State private var appID = ""
+    @State private var secret = ""
+    @State private var configured = false
+    @State private var failed = false
+
+    var body: some View {
+        DisclosureGroup(configured ? "顺丰原生轨迹 · 已配置" : "顺丰原生轨迹（可选）") {
+            Text("仅适用于获授权调用顺丰官网轨迹接口的账号。普通用户留空即可使用官网查询。凭据仅保存在本机钥匙串。")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("App ID", text: $appID).textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField("App Secret", text: $secret)
+            if failed { Text("未能保存，请检查钥匙串权限").foregroundStyle(.red) }
+            HStack {
+                Button("保存") {
+                    ParcelAccounts.invalidateSync(account)
+                    NativeTracking.save("sf.id." + account, value: appID)
+                    NativeTracking.save("sf.secret." + account, value: secret)
+                    failed = NativeTracking.get("sf.id." + account) != appID || NativeTracking.get("sf.secret." + account) != secret
+                    if failed { SFRouteAuthorization.clear(account) }
+                    configured = !failed
+                    secret = ""
+                    appID = ""
+                }.disabled(appID.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) == nil || secret.isEmpty)
+                if configured {
+                    Button("清除", role: .destructive) {
+                        ParcelAccounts.invalidateSync(account)
+                        SFRouteAuthorization.clear(account)
+                        configured = false
+                        secret = ""
+                        appID = ""
+                    }
+                }
+            }.buttonStyle(.bordered)
+        }.onAppear { configured = SFRouteAuthorization.configured(account) }
+    }
+}
+
 struct MultiAccountPage: View {
     @Environment(\.scenePhase) private var scenePhase
     let platformID: String
@@ -976,14 +1017,16 @@ struct MultiAccountPage: View {
                     Text("默认").font(.caption).foregroundStyle(.blue)
                 }
             }
+            if kind == "sf" { SFRouteSettings(account: account.id) }
             if kind == "douyin" && validAccounts.contains(account.id) {
                 DouyinMallPermission(accountID: account.id)
             }
             Divider()
             HStack(spacing: 10) {
                 Button {
-                    if kind == "taobao" || ShopOrderReader.supports(kind) {
+                    if kind == "taobao" || kind == "sf" || kind == "jd" || ShopOrderReader.supports(kind) {
                         ParcelAccounts.invalidateSync(account.id)
+                        if kind == "sf" { SFRouteAuthorization.clear(account.id) }
                     }
                     if kind == "douyin" {
                         DouyinSessionVault.clear(account.id)

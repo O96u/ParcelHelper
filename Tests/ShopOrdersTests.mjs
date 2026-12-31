@@ -166,6 +166,14 @@ assert.ok(result.error);
 console.log('PASS: Huawei split shipments, exclusions, account expiry and origin checks');
 console.log('PASS: Xiaomi Store and Douyin orders, rotation, split shipments, origin and auth failures');
 
+let restoredCalls=0;
+const authorizedOrder=async()=>{restoredCalls++;return {status:200,raw:JSON.stringify({status_code:0,data:[{order_id:id,status:'运输中',trackingno:'SF123456789'}]})}};
+const recoveredMall=await run('douyin',()=>assert.fail('unexpected web request'),0,undefined,'请先登录',authorizedOrder,true);
+assert.equal(recoveredMall.rows[0].mail,'SF123456789');
+const previousCalls=restoredCalls;
+await run('douyin',()=>assert.fail(),0,undefined,'请先登录，完成安全验证',authorizedOrder,true);
+await run('douyin',()=>assert.fail(),0,undefined,'请先登录',authorizedOrder,false);
+assert.equal(restoredCalls,previousCalls);
 let directCalls=0;
 result=await run('douyin',()=>assert.fail('unexpected web request'),0,undefined,'',async ({url})=>{
   directCalls++;

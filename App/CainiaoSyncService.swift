@@ -280,6 +280,7 @@ import CryptoKit
                     let listedStatus = out[index].summaryStatus
                     let useDetail = detail.status == "已取消" || (listedStatus != .picked && (listedStatus != .signed || detail.summaryStatus == .picked))
                     if useDetail {
+                        if out[index].code.isEmpty && !detail.pickup.isEmpty { out[index].code = detail.pickup }
                         out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
                     }
                     out[index].tracks = detail.nodes
@@ -317,6 +318,7 @@ import CryptoKit
                 row.mailNo = mail
                 row.emptyCainiaoDetail = detail.empty
                 row.company = detail.company
+                row.code = detail.pickup
                 row.latest = detail.status.isEmpty ? (detail.nodes.first?.text ?? "") : detail.status
                 row.summaryStatus = detail.summaryStatus
                 row.tracks = detail.nodes
@@ -364,8 +366,8 @@ import CryptoKit
     // invalidate the rest of the order-list import.
     static func cainiaoTrack(
         _ mail: String, accountID: String? = nil
-    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool)? {
-        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool) {
+    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool, pickup: String)? {
+        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool, pickup: String) {
             let data = SyncJSON.dict(result["data"])
             let payload = SyncJSON.dict(data["data"]).isEmpty ? data : SyncJSON.dict(data["data"])
             var containers: [[String: Any]] = []
@@ -375,13 +377,13 @@ import CryptoKit
                     let number = SyncJSON.first(entry, ["mailNo", "mail_no", "waybillNo"])
                     return Parcel.waybill(number) == Parcel.waybill(mail) || (number.isEmpty && entries.count == 1)
                 }
-                guard let matching else { return ("", [], "", nil, false) }
+                guard let matching else { return ("", [], "", nil, false, "") }
                 containers.append(matching)
             }
             let resultObject = SyncJSON.dict(payload["result"])
             if !resultObject.isEmpty {
                 let number = SyncJSON.first(resultObject, ["mailNo", "mail_no", "waybillNo"])
-                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil, false) }
+                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil, false, "") }
                 containers.append(resultObject)
             }
             containers.append(payload)
@@ -420,7 +422,7 @@ import CryptoKit
                 if !nodes.isEmpty { break }
             }
             if containers.contains(where: cainiaoCancelled) {
-                return (company, nodes, "已取消", nil, false)
+                return (company, nodes, "已取消", nil, false, "")
             }
             // SIGN from the official Cainiao package-detail response means
             // signed/delivered, not necessarily collected by the recipient.
@@ -446,7 +448,22 @@ import CryptoKit
             let empty = nodes.isEmpty && summaryStatus == nil &&
                 (raw.isEmpty || ShipmentImport.genericTransit(raw)) &&
                 containers.contains(where: SyncJSON.emptyCainiaoDetail)
-            return (company, nodes, status, summaryStatus, empty)
+            let sorted = TrackMerge.ordered(nodes)
+            let state = Parcel.trackingStatus(sorted.first?.text ?? status, reported: sorted.first?.status, summary: summaryStatus)
+            var pickup = ""
+            if state == .pending {
+                for container in containers {
+                    let station = SyncJSON.dict(container["packageStation"] ?? container["package_station"] ?? container["station"] ?? container["pkgStation"])
+                    let no = SyncJSON.first(station, ["mailNo", "mail_no", "waybillNo"])
+                    guard no.isEmpty || Parcel.waybill(no) == Parcel.waybill(mail) else { continue }
+                    let feature = SyncJSON.dict(container["feature"])
+                    let featureNo = SyncJSON.first(feature, ["mailNo", "mail_no", "waybillNo"])
+                    pickup = SyncJSON.cainiaoPickup(station: station, feature: featureNo.isEmpty || Parcel.waybill(featureNo) == Parcel.waybill(mail) ? feature : [:])
+                    if !pickup.isEmpty { break }
+                }
+                if pickup.isEmpty { pickup = TrackMerge.pickupInRoute(sorted) ?? "" }
+            }
+            return (company, sorted, status, summaryStatus, empty, pickup)
         }
 
         // A package status still has value without a timeline. Try to fill in
@@ -480,7 +497,8 @@ import CryptoKit
             if !second.nodes.isEmpty || !second.status.isEmpty {
                 return (second.company.isEmpty ? first?.company ?? "" : second.company,
                         second.nodes, second.status.isEmpty ? first?.status ?? "" : second.status,
-                        second.summaryStatus ?? first?.summaryStatus, false)
+                        second.summaryStatus ?? first?.summaryStatus, false,
+                        second.pickup.isEmpty && second.status.isEmpty ? first?.pickup ?? "" : second.pickup)
             }
         }
         if let first, first.empty || !first.status.isEmpty || !first.company.isEmpty { return first }
