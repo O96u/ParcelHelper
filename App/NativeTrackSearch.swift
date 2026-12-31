@@ -54,7 +54,7 @@ struct NativeTrackSearchPage: View {
                 .padding(14)
                 .background(Color(uiColor:.secondarySystemGroupedBackground),
                             in:RoundedRectangle(cornerRadius:19))
-                Text("优先使用默认淘宝账号查询菜鸟物流，查不到时尝试已配置的快递鸟和快递100。")
+                Text("京东和顺丰单号优先查询对应快递，其他单号优先查菜鸟，查不到时尝试已配置的快递鸟和快递100。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button(action:search) {
                     HStack {
@@ -201,8 +201,8 @@ struct NativeTrackSearchPage: View {
                 let account = ParcelAccounts.activeID(for: "taobao")
                 let generation = ParcelAccounts.syncGeneration(account)
                 let found = try await NativeTracking.lookup(mail, shipperCode: shipperCode, phone: phoneTail, accountIDs: [account])
-                lookupOwner = found.provider == "菜鸟" ? account : nil
-                ownerGeneration = generation
+                lookupOwner = found.owner ?? (found.provider == "菜鸟" ? account : nil)
+                ownerGeneration = found.owner.map { ParcelAccounts.syncGeneration($0) } ?? generation
                 result = found
                 history=NativeTracking.history()
             } catch {
@@ -219,7 +219,8 @@ struct NativeTrackSearchPage: View {
             ($0.mailNo ?? "").caseInsensitiveCompare(r.mailNo) == .orderedSame
         } ?? Parcel()
         if let owner = lookupOwner {
-            guard ParcelAccounts.canSync("taobao", accountID: owner),
+            let kind = r.provider == "京东快递" ? "jd" : (r.provider == "顺丰速运" ? "sf" : "taobao")
+            guard ParcelAccounts.canSync(kind, accountID: owner),
                   ParcelAccounts.syncGeneration(owner) == ownerGeneration else {
                 errorNotice = "查询账号已变化，请重新查询"
                 return
@@ -241,6 +242,8 @@ struct NativeTrackSearchPage: View {
             switch r.provider {
             case "快递鸟": source = ("kdniao", "快递鸟")
             case "快递100": source = ("kuaidi100", "快递100")
+            case "顺丰速运": source = ("sf", "顺丰速运")
+            case "京东快递": source = ("jdexpress", "京东快递")
             case "菜鸟": source = ("cainiao", "菜鸟")
             case "拼多多": source = ("pdd", "拼多多")
             default:

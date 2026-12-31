@@ -18,6 +18,7 @@ struct NativeTrackLookup {
     var receiverAddress: String = ""
     var provider: String = ""
     var pickupCode: String = ""
+    var owner: String? = nil
 }
 @MainActor enum NativeTracking {
     private static var activeWaybills = Set<String>()
@@ -266,8 +267,45 @@ struct NativeTrackLookup {
         // This retains the original account context for friends' parcels.
         var blockedAccounts = Set<String>()
         var sourceFailure: NativeSyncError?
-        if !backgroundOnly, let native = await NativeParcelSync.lookupShipment(
-            mail, source: source, accountIDs: accountIDs, pddLookups: pddLookups, newerThan: newerThan, onPddFailure: { id, failure in
+        let direct = CarrierFeed.service(mail, hint: shipperCode) ?? (source == "sf" || source == "jdexpress" ? source : nil)
+        if let platform = direct {
+            let owner = accountIDs.first { ParcelAccounts.canSync(platform, accountID: $0) } ?? ParcelAccounts.activeID(for: platform)
+            if ParcelAccounts.canSync(platform, accountID: owner), await ParcelAccounts.hasSession(platform, accountID: owner) {
+                do {
+                    let response = try await CarrierTransport.fetch(platform, account: owner, mail: mail.uppercased(), tail: phone)
+                    let scans = try CarrierFeed.traces(response, platform: platform, mail: mail)
+                    if let latest = scans.first {
+                        let label = CarrierFeed.label(platform)
+                        let result = NativeTrackLookup(mailNo: mail, company: label, shipperCode: platform == "sf" ? "SF" : "JD",
+                            latest: latest.text, nodes: scans, provider: label, owner: owner)
+                        if usable(result) {
+                            if !backgroundOnly { remember(mail) }
+                            return result
+                        }
+                        retain(result)
+                    } else if platform == "sf",
+                              let item = CarrierFeed.row(SyncJSON.dict(response["result"]), platform: platform, account: owner),
+                              item.mailNo == Parcel.waybill(mail) {
+                        retain(NativeTrackLookup(mailNo: mail, company: item.company, shipperCode: "SF",
+                            latest: item.latest, nodes: [], summaryStatus: item.summaryStatus,
+                            provider: CarrierFeed.label(platform), owner: owner))
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    failures.append(CarrierFeed.label(platform) + "暂未取得轨迹")
+                    ParcelRunLog.record(platform, "收件轨迹未取得，继续检查已授权来源")
+                }
+            }
+        }
+        try Task.checkCancellation()
+        var owners = accountIDs
+        if !owners.contains(where: { ParcelAccounts.canSync("taobao", accountID: $0) }),
+           PlatformSession.isEnabled("cainiao") {
+            let fallback = ParcelAccounts.activeID(for: "taobao")
+            if await ParcelAccounts.hasSession("taobao", accountID: fallback) { owners.append(fallback) }
+        }
+        if let native = await NativeParcelSync.lookupShipment(
+            mail, source: source, accountIDs: owners, pddLookups: pddLookups, newerThan: newerThan, onPddFailure: { id, failure in
                 switch failure {
                 case .verify:
                     blockedAccounts.insert(id)

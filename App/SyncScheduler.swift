@@ -131,9 +131,12 @@ import UIKit
 
     private static func refreshSubscriptions(force: Bool) async -> Int {
         let store = ParcelStore.shared
-        let fallbackAvailable = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
+        let hasCainiao = await ParcelAccounts.hasSession("taobao", accountID: ParcelAccounts.activeID(for: "taobao"))
+        let fallbackAvailable = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured ||
+            (hasCainiao && PlatformSession.isEnabled("cainiao"))
         let candidates = store.snapshot.parcels.filter { parcel in
             let source = parcel.source ?? ""
+            let direct = CarrierFeed.service(parcel.mailNo ?? "", hint: parcel.shipperCode ?? "") != nil
             let key = "native.subscription.at." + parcel.uuid
             let stalePdd = source == "pdd" && PddAccountProtection.webAccessAllowed &&
                 (force || parcel.needsRouteRefresh()) && parcel.trackingAccountIDs.contains { id in
@@ -143,9 +146,9 @@ import UIKit
             let linked = parcel.trackingAccountIDs
             let enrich = linked.count > 1 && (force || parcel.needsRouteRefresh()) &&
                 linked.contains { ParcelAccounts.canSync("taobao", accountID: $0) || ParcelAccounts.canSync("pdd", accountID: $0) }
-            guard !(parcel.mailNo ?? "").isEmpty, enrich || stalePdd ||
+            guard !(parcel.mailNo ?? "").isEmpty, direct || enrich || stalePdd ||
                   ["clipboard", "kdniao", "kuaidi100", "public", "publictracking", "manual", ""].contains(source) ||
-                  (source == "jd" && fallbackAvailable) else { return false }
+                  ["sf","jdexpress"].contains(source) || fallbackAvailable else { return false }
             let state = ForegroundPolicy.activity(parcel)
             return state != .idle &&
                 ForegroundPolicy.due(UserDefaults.standard.double(forKey: key), after: force ? 0 : ForegroundPolicy.delay(state))
@@ -241,7 +244,7 @@ import UIKit
             if id == "cainiao" && defaults.object(forKey: "native.platform.enabled.cainiao") as? Bool == false { continue }
             if id == "pdd" && !PddAccountProtection.webAccessAllowed { continue }
             let lane = lanes[0].count <= lanes[1].count ? 0 : 1
-            let kind = id == "cainiao" ? "taobao" : id
+            let kind = ParcelAccounts.canonical(id)
             let accounts = id == "mi" ? [ParcelAccounts.activeID(for: id)] : ParcelAccounts.accounts(for: kind).map(\.id)
             for account in accounts {
                 let suffix = id + "." + account

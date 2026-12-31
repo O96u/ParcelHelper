@@ -604,7 +604,7 @@ struct ParcelUpdatePage: View {
     // Keep source IDs unchanged in sync/storage. Translate only text that
     // reaches the diagnostic interface or its shareable export.
     private static let subsystemNames: [String: String] = [
-        "jd": "京东", "taobao": "淘宝", "cainiao": "菜鸟",
+        "jdexpress": "京东快递", "jd": "京东", "taobao": "淘宝", "cainiao": "菜鸟",
         "pdd": "拼多多", "fengchao": "丰巢", "mi": "小米",
         "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音", "kdniao": "快递鸟",
         "kuaidi100": "快递100",

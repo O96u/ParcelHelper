@@ -403,7 +403,7 @@ import WidgetKit
     /// Retain records linked to other authorized accounts.
     @discardableResult
     func removeImportedParcels(linkedTo accountID: String, platform: String) -> Int {
-        let sources: Set<String> = platform == "taobao" ? ["taobao", "cainiao"] : [platform]
+        let sources: Set<String> = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "jd" ? ["jd","jdexpress"] : [platform])
         let legacy = accountID.hasPrefix("legacy:")
         var survivors: [Parcel] = []
         var removed = 0

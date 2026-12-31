@@ -44,6 +44,15 @@ run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
   sed -n '/static func cainiaoPackages/,$p' App/CainiaoSyncService.swift
   echo 'extension NativeParcelSync {'
   sed -n '/static func pddPackages/,$p' App/PddSyncService.swift
+  echo '#if canImport(FoundationNetworking)'
+  echo 'import FoundationNetworking'
+  echo '#endif'
+  echo 'extension NativeTracking {'
+  sed -n '/static func lookup(_ mailRaw:/,/^    }/p' App/NativeTracking.swift
+  echo '}'
+  sed -n '/^@MainActor enum CarrierTransport {/,/^}/p' App/NativePlatformSync.swift |
+    sed '/let config = URLSessionConfiguration.ephemeral/,/let (data, response) = try await session.data/c\
+        let (data, response) = try FixtureTransport.data(for: req)'
 } > "$work/sync.swift"
 run_swift shipment-merge Shared/Models.swift "$work/sync.swift" Tests/ShipmentMergeTests.swift
 run_swift widget-group Shared/HomeWidgetSnapshot.swift Tests/WidgetGroupTests.swift

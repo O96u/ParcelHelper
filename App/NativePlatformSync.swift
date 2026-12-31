@@ -127,6 +127,99 @@ enum SyncJSON {
     }
 }
 
+// Receiving lists and single-waybill responses have different schemas.
+// Keep parsing independent of WebKit so all three refresh paths use the same checks.
+enum CarrierFeed {
+    typealias Object = [String: Any]
+    static func service(_ number: String, hint: String = "") -> String? {
+        let mail = Parcel.waybill(number)
+        guard SyncJSON.isMail(mail), mail.contains(where: { $0.isNumber }) else { return nil }
+        if mail.hasPrefix("SF") { return "sf" }
+        if mail.hasPrefix("JD") { return "jdexpress" }
+        if hint.uppercased() == "JD" { return "jdexpress" }
+        if hint.uppercased() == "SF" { return "sf" }
+        return nil
+    }
+
+    static func label(_ platform: String) -> String { platform == "sf" ? "顺丰速运" : "京东快递" }
+
+    static func records(_ root: Object, platform: String) throws -> [Object] {
+        let raw: Any?
+        if platform == "sf" {
+            let code = SyncJSON.str(root["code"])
+            if code == "121" { throw NativeSyncError.noLogin("顺丰登录已过期，请重新登录") }
+            guard code == "0" else { throw NativeSyncError.unavailable("顺丰未返回有效结果") }
+            raw = SyncJSON.dict(root["result"])["data"]
+        } else {
+            raw = SyncJSON.dict(root["packageReceiveData"])["orderInfos"]
+        }
+        guard let rows = raw as? [Object] else { throw NativeSyncError.badResponse("未识别到收件列表") }
+        return rows
+    }
+
+    static func row(_ object: Object, platform: String, account: String) -> NativeSyncParcel? {
+        let sf = platform == "sf"
+        let base = SyncJSON.dict(object["baseOrderInfo"])
+        let info = SyncJSON.dict(base["cusBaseInfo"])
+        let ship = SyncJSON.dict(object["shipmentInfo"])
+        let mail = Parcel.waybill(SyncJSON.str(sf ? object["waybillno"] : base["customOrderNo"]))
+        guard SyncJSON.isMail(mail), mail.contains(where: { $0.isNumber }) else { return nil }
+        let status = SyncJSON.str(sf ? object["waybillStatus"] : info["orderStatus"])
+        let states = sf ? ["2":"运输中","3":"派送中","4":"已签收","8":"已退回","9":"已转寄","10":"已取件","11":"待取件","12":"异常","13":"待派送"] :
+            ["1":"待揽件","2":"运输中","3":"派送中","4":"已签收","5":"已拒收","7":"异常","8":"已揽件","9":"待取件"]
+        guard let state = states[status] else { return nil }
+        var item = NativeSyncParcel(source: platform)
+        item.company = label(platform)
+        item.mailNo = mail
+        item.accountID = account
+        item.latest = state
+        item.arrived = state == "待取件"
+        item.summaryStatus = item.arrived ? .pending : Parcel.trackingStatus(state)
+        if ["已拒收","已退回"].contains(state) { item.summaryStatus = .returned }
+        if item.arrived && !sf {
+            item.code = SyncJSON.pickup(SyncJSON.str(ship["receiveCode"]))
+            item.station = SyncJSON.str(SyncJSON.dict(ship["endStation"])["stationName"])
+        }
+        item.providerEvent = TrackMerge.date(SyncJSON.first(sf ? object : info,
+            ["updateTime","lastOperateTime","endTime","deliveryEndTime","createTime"]))
+        return item
+    }
+
+    static func traces(_ root: Object, platform: String, mail: String) throws -> [TrackNode] {
+        let sf = platform == "sf"
+        let payload = SyncJSON.dict(root[sf ? "result" : "data"])
+        func matches(_ obj: Object) -> Bool {
+            let reported = Parcel.waybill(SyncJSON.first(obj, ["waybillCode","waybillNo","waybillno","mailNo"]))
+            return reported.isEmpty || reported == Parcel.waybill(mail)
+        }
+        guard matches(payload), matches(root) else { throw NativeSyncError.badResponse("返回运单号不匹配") }
+        var events: [Object] = []
+        if sf {
+            if SyncJSON.str(root["code"]) == "121" { throw NativeSyncError.noLogin("顺丰登录已过期") }
+            guard SyncJSON.str(root["code"]) == "0" else { throw NativeSyncError.unavailable("顺丰详情暂不可用") }
+            if let group = SyncJSON.list(payload["waybillRoutes"]).first(where: {
+                Parcel.waybill(SyncJSON.str($0["id"])) == Parcel.waybill(mail)
+            }) {
+                events = SyncJSON.list(group["routes"])
+            } else {
+                events = SyncJSON.list(payload["routes"] ?? payload["routeList"])
+            }
+        } else {
+            for group in SyncJSON.list(payload["waybillTraceDtos"]) where matches(group) {
+                events += SyncJSON.list(group["waybillTraceList"])
+            }
+        }
+        let nodes = events.compactMap { event -> TrackNode? in
+            guard matches(event), SyncJSON.str(event["hideStatus"]) != "1" else { return nil }
+            let text = SyncJSON.first(event, ["remark","descr","description"])
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            guard !text.isEmpty else { return nil }
+            return TrackNode(time: SyncJSON.first(event, ["scanDateTime","operateTime","time"]), text: text)
+        }
+        return TrackMerge.ordered(nodes)
+    }
+}
+
 @MainActor enum WebCookieRequest {
     static let store = WKWebsiteDataStore.default().httpCookieStore
     static func cookieStore(accountID: String? = nil) -> WKHTTPCookieStore {
@@ -341,7 +434,7 @@ enum SyncJSON {
 }
 
 @MainActor enum NativeParcelSync {
-    static let platforms = ["pdd", "cainiao", "fengchao", "mi"]
+    static let platforms = ["pdd", "cainiao", "fengchao", "mi", "jdexpress", "sf"]
     @TaskLocal static var backgroundDiscovery = false
 
     static func discover(_ platform: String, account: String) async throws {
@@ -412,6 +505,9 @@ enum SyncJSON {
             else if id == "cainiao" {
                 incoming = try await cainiaoPackages(accountID: selected, manual: force, warnings: &warnings)
             }
+            else if id == "jdexpress" || id == "sf" {
+                incoming = try await CarrierTransport.receive(id, account: selected, pages: force ? 3 : 1, warnings: &warnings)
+            }
             else if id == "fengchao" { incoming = try await NativeFengchao.packages(accountID: selected) }
             else { incoming = try await NativeMiExpress.packages(manual: force) }
             let prepared = await Task.detached(priority: .utility) {
@@ -444,7 +540,7 @@ enum SyncJSON {
             if warnings.isEmpty && count == 0 { ParcelStore.shared.publishWidgetTimestamp() }
             if warnings.isEmpty { UserDefaults.standard.set(true, forKey: baselineKey) }
             let result = NativeSyncResult(
-                name: id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
+                name: ["jdexpress","sf"].contains(id) ? CarrierFeed.label(id) : id == "pdd" ? "拼多多驿站包裹" : (id == "cainiao" ? "菜鸟" : (id == "fengchao" ? "丰巢" : "小米")),
                 found: incoming.count, imported: count, errors: warnings)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id)
             UserDefaults.standard.set(result.description, forKey: "native.sync.result." + id + "." + selected)
@@ -521,7 +617,7 @@ enum SyncJSON {
         return trimmed
     }
     static func isAggregator(_ source: String?) -> Bool {
-        ["cainiao", "fengchao", "mi"].contains(source ?? "")
+        ["cainiao", "fengchao", "mi", "jdexpress", "sf"].contains(source ?? "")
     }
     static func arrivalKind(_ text: String) -> String {
         let noPickup = ["转运中心", "分拨中心", "集散中心", "运转中心", "揽收", "正在派送", "派件中"]
@@ -755,7 +851,7 @@ enum SyncJSON {
                 (shoppingOrder && (isAggregator(priorSource) || stationOnly || orderFeed)) {
                 p.source = row.source
                 let names = ["douyin": "抖音商城", "vmall": "华为商城", "mistore": "小米商城", "pdd": "拼多多", "cainiao": "菜鸟", "taobao": "淘宝",
-                             "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
+                             "jdexpress": "京东快递", "sf": "顺丰速运", "jd": "京东", "fengchao": "丰巢", "mi": "小米"]
                 p.srcApp = SourceApp(id: row.source, name: names[row.source] ?? row.source)
             }
             let preferOrder = orderFeed || (shoppingOrder && stationOnly)
@@ -1206,5 +1302,103 @@ enum SyncJSON {
             combined.pickupCode = pickup
         }
         return combined
+    }
+}
+
+@MainActor enum CarrierTransport {
+    static func fetch(_ platform: String, account: String, page: Int = 1, mail: String? = nil, tail: String = "") async throws -> CarrierFeed.Object {
+        let sf = platform == "sf"
+        guard sf || platform == "jdexpress", mail.map(SyncJSON.isMail) ?? true else {
+            throw NativeSyncError.badResponse("运单格式错误")
+        }
+        let generation = ParcelAccounts.syncGeneration(account)
+        func current() -> Bool {
+            ParcelAccounts.canSync(platform, accountID: account) && ParcelAccounts.syncGeneration(account) == generation
+        }
+        let cooldown = ProviderCooldown(platform, account)
+        try cooldown.check()
+        guard current() else { throw CancellationError() }
+        let address: String
+        var body: Any?
+        if sf {
+            let path = mail.map { "waybill/\($0)/detail" } ?? "waybillList/getPaginatedWaybillList"
+            address = "https://www.sf-express.com/sf-service-core-web/service/" + path + "?lang=sc&region=cn&translate=sc"
+            if mail == nil {
+                body = ["pageNo": page, "pageSize": 20, "condition": ["dataType": 1, "supportWaybillStatusNew": true]] as [String: Any]
+            }
+        } else {
+            address = "https://lop-proxy.jd.com/order/" + (mail == nil ? "searchOrderNew" : "queryExpressTraceGroupPublicNew")
+            let params: [String: Any]
+            if let mail {
+                let digits = tail.range(of: "^[0-9]{4}$", options: .regularExpression) != nil ? tail : ""
+                params = ["entrance":"JDAPP","client":"2","apiVersion":"1.0.0","source":4,"productType":10,
+                          "waybillCode":mail,"phoneLast4":digits,"pin":""]
+            } else {
+                params = ["operator":"","channelInfo":["versionRequest":0,"orderMedium":"JD-H5","businessEntry":"800"] as [String:Any],
+                          "baseCondition":["searchTypeList":[1]],"pageInfo":["pageSize":20,"pageNum":page],
+                          "extendProps":["volumeUnit":"M3","version":1] as [String:Any]]
+            }
+            body = [params]
+        }
+        guard let url = URL(string: address) else { throw NativeSyncError.badResponse("查询地址无效") }
+        let cookies = await WebCookieRequest.mtopCookies(for: url, accountID: account)
+        guard current() else { throw CancellationError() }
+        guard cookies.contains(where: { $0.name == (sf ? "loginUser" : "pt_key") }) else {
+            throw NativeSyncError.noLogin(CarrierFeed.label(platform) + "需要重新登录")
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        req.httpShouldHandleCookies = false
+        req.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+        req.setValue(sf ? "https://www.sf-express.com/chn/sc/waybill/list" : "https://logistics-mrd.jd.com/", forHTTPHeaderField: "Referer")
+        if !sf {
+            req.setValue("https://logistics-mrd.jd.com", forHTTPHeaderField: "Origin")
+            req.setValue("logistics-mrd.jd.com", forHTTPHeaderField: "LOP-DN")
+            req.setValue(#"{"appid":158,"ticket_type":"m","biz":"express"}"#, forHTTPHeaderField: "AppParams")
+            req.setValue(#"{"appName":"c2c","client":"m"}"#, forHTTPHeaderField: "ClientInfo")
+        }
+        if let body {
+            req.httpMethod = "POST"
+            req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: req, delegate: ShopNoRedirect())
+        try Task.checkCancellation()
+        guard current() else { throw CancellationError() }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw NativeSyncError.badResponse("请求已跳转") }
+        try cooldown.checkHTTP(http.statusCode)
+        guard http.statusCode == 200, data.count < 8_000_000,
+              let root = try JSONSerialization.jsonObject(with: data) as? CarrierFeed.Object else {
+            throw NativeSyncError.badResponse("快递服务未返回有效数据")
+        }
+        return root
+    }
+
+    static func receive(_ platform: String, account: String, pages: Int, warnings: inout [String]) async throws -> [NativeSyncParcel] {
+        var seen = Set<String>()
+        var results: [NativeSyncParcel] = []
+        for page in 1...pages {
+            do {
+                if page > 1 { try await Task.sleep(for: .milliseconds(500)) }
+                let root = try await fetch(platform, account: account, page: page)
+                let rows = try CarrierFeed.records(root, platform: platform)
+                let before = results.count
+                for object in rows {
+                    if let item = CarrierFeed.row(object, platform: platform, account: account),
+                       seen.insert(item.mailNo).inserted { results.append(item) }
+                }
+                if rows.count < 20 || before == results.count { break }
+            } catch {
+                try Task.checkCancellation()
+                if results.isEmpty || error is CancellationError { throw error }
+                warnings.append("后续收件列表未完整读取")
+                break
+            }
+        }
+        return results
     }
 }

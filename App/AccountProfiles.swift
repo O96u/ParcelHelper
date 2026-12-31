@@ -14,7 +14,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
 
 @MainActor enum ParcelAccounts {
     private static let storageKey = "native.account.profiles.v1"
-    private static let platforms = ["taobao", "jd", "pdd", "fengchao", "mistore", "vmall", "douyin"]
+    private static let platforms = ["taobao", "jd", "sf", "pdd", "fengchao", "mistore", "vmall", "douyin"]
     private static var generations: [String: Int] = [:]
     private static var unlinking = Set<String>()
     static func syncGeneration(_ accountID: String) -> Int { generations[accountID, default: 0] }
@@ -27,7 +27,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     }
 
     static func resetQueryState(_ platform: String, account: String) {
-        let sources = platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
+        let sources = platform == "jd" ? ["jd", "jdexpress"] : platform == "taobao" ? ["taobao", "cainiao"] : (platform == "pdd" ? ["pdd", "pddStation"] : [platform])
         for source in sources {
             AccountQueryState.waiting.save(source, account)
             // Clear stale authentication backoff, preserving the provider's hard cooldown.
@@ -48,7 +48,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     }
 
     static func canonical(_ platform: String) -> String {
-        platform == "cainiao" ? "taobao" : platform
+        platform == "cainiao" ? "taobao" : (platform == "jdexpress" ? "jd" : platform)
     }
     static func legacyID(_ platform: String) -> String {
         "legacy:" + canonical(platform)
@@ -64,7 +64,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func accounts(for platform: String) -> [ParcelAccountProfile] {
         let kind = canonical(platform)
         guard platforms.contains(kind) else { return [] }
-        if ShopOrderReader.supports(kind) { return saved.filter { $0.platform == kind } }
+        if kind == "sf" || ShopOrderReader.supports(kind) { return saved.filter { $0.platform == kind } }
         let legacyName = UserDefaults.standard.string(
             forKey: "native.account.legacy.name." + kind) ?? "原有账号"
         let legacy = ParcelAccountProfile(id: legacyID(kind), platform: kind,
@@ -167,6 +167,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         let names: Set<String>
         switch kind {
         case "taobao": domain = "taobao.com"; names = ["unb", "tracknick"]
+        case "sf": domain = "sf-express.com"; names = ["loginUser"]
         case "jd": domain = "jd.com"; names = ["pt_key"]
         case "vmall": domain = "vmall.com"; names = ["euid"]
         case "mistore": domain = "mi.com"; names = ["serviceToken"]
@@ -700,7 +701,7 @@ struct MultiAccountPage: View {
     private var kind: String { ParcelAccounts.canonical(platformID) }
     private var brandID: String { platformID == "cainiao" ? "cainiao" : kind }
     private var title: String {
-        ["taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
+        ["sf": "顺丰速运", "taobao": "淘宝", "cainiao": "菜鸟", "jd": "京东",
          "pdd": "拼多多", "fengchao": "丰巢", "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音商城"][brandID] ?? kind
     }
     private var records: [ParcelAccountProfile] { ParcelAccounts.accounts(for: kind) }
@@ -715,6 +716,10 @@ struct MultiAccountPage: View {
                 }
                 if kind == "douyin" {
                     NavigationLink("手动导入抖音物流") { DouyinImportView() }
+                }
+                if kind == "jd" || kind == "sf" {
+                    Text(kind == "jd" ? "京东账号同时用于购物订单和京东快递收件查询，两项分别显示结果。" : "请在顺丰官网完成登录。授权后查询收件列表和运单详情。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Text("授权账号")
                     .font(.system(size: 13))
@@ -936,7 +941,7 @@ struct MultiAccountPage: View {
     private func accountCard(_ account: ParcelAccountProfile) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Image("brand_" + (brandID == "mistore" ? "mi" : brandID))
+                Image(brandID == "sf" ? "carrier_sf" : "brand_" + (brandID == "mistore" ? "mi" : brandID))
                     .resizable().scaledToFill()
                     .frame(width: 45, height: 45)
                     .clipShape(RoundedRectangle(cornerRadius: 13))
@@ -944,6 +949,7 @@ struct MultiAccountPage: View {
                     Text(account.nickname).font(.headline)
                     if validAccounts.contains(account.id) {
                         QueryStateLabel(brandID, account.id, label: kind == "pdd" ? "购物订单 · " : "")
+                        if kind == "jd" { QueryStateLabel("jdexpress", account.id, label: "京东快递 · ") }
                         if kind == "pdd" { QueryStateLabel("pddStation", account.id, label: "驿站 · ") }
                     } else {
                         Text("网页登录状态待验证").font(.caption).foregroundStyle(.secondary)
@@ -1116,6 +1122,10 @@ struct MultiAccountPage: View {
             let reason = NativeWebAutoSync.shared.lastQueueDecision(kind, accountID: account.id)
             messages.append(queued ? "已安排" + title + "订单同步，结果将在账号下方显示" : reason)
         } else if kind == "jd" {
+            do {
+                let result = try await NativeParcelSync.run("jdexpress", force: true, accountID: account.id)
+                messages.append(result.description)
+            } catch { messages.append("京东快递 · " + error.localizedDescription) }
             let queued = await NativeWebAutoSync.shared.request(
                 "jd", force: true, accountID: account.id)
             let reason = await NativeWebAutoSync.shared.lastQueueDecision("jd", accountID: account.id)

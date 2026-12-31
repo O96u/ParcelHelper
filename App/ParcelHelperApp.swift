@@ -254,6 +254,12 @@ private final class ParcelBGTaskCompletion {
     private static var listAccounts: [(platform: String, account: String)] {
         var result: [(String, String)] = []
         let defaults = UserDefaults.standard
+        for platform in ["jdexpress", "sf"] {
+            for profile in ParcelAccounts.accounts(for: platform) where !profile.isLegacy ||
+                defaults.bool(forKey: "native.sync.baseline." + platform + "." + profile.id) {
+                result.append((platform, profile.id))
+            }
+        }
         if PddAccountProtection.webAccessAllowed {
             for profile in ParcelAccounts.accounts(for: "pdd") where !PddSessionVault.token(for: profile.id).isEmpty {
                 result.append(("pdd", profile.id))
@@ -318,7 +324,7 @@ private final class ParcelBGTaskCompletion {
         let discovery = !listAccounts.isEmpty || NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
             NativeFengchao.hasSession(for: $0.id)
         }
-        let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
+        let tracking = !listAccounts.isEmpty || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         guard discovery || (tracking && activity != .idle) else {
             scheduling = false
             cancelScheduled()
@@ -414,8 +420,11 @@ private final class ParcelBGTaskCompletion {
     }
 
     private static func refreshOneExistingWaybill() async -> Bool? {
-        guard NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured else { return nil }
+        let platforms = Set(listAccounts.map { $0.platform })
+        let universal = platforms.contains("cainiao") || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         let candidates = ParcelStore.shared.snapshot.parcels.filter {
+            (universal || platforms.contains(CarrierFeed.service($0.mailNo ?? "", hint: $0.shipperCode ?? "") ?? "") ||
+                ($0.source == "pdd" && platforms.contains("pdd"))) &&
             $0.type == "delivery" && ($0.isTransit || $0.isPending) &&
             ForegroundPolicy.due(UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid), after: 1800) &&
             ($0.mailNo ?? "").range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil
@@ -432,11 +441,13 @@ private final class ParcelBGTaskCompletion {
         guard let mail = candidate.mailNo else { return nil }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "native.subscription.at." + candidate.uuid)
         do {
-            let found = try await NativeTracking.lookup(
+            let found = try await NativeParcelSync.$backgroundDiscovery.withValue(true) {
+                try await NativeTracking.lookup(
                 mail, source: candidate.source, shipperCode: candidate.shipperCode ?? "",
                 phone: NativeTracking.phone(for: mail),
-                accountIDs: candidate.linkedAccounts ?? [], backgroundOnly: true,
+                accountIDs: candidate.trackingAccountIDs, pddLookups: candidate.pddLookups, backgroundOnly: true,
                 newerThan: TrackMerge.latest(candidate.trackNodes).flatMap { TrackMerge.date($0.time) })
+            }
             guard !Task.isCancelled else { return false }
             guard var current = ParcelStore.shared.snapshot.parcels.first(where: {
                 $0.uuid == candidate.uuid && $0.mailNo == mail &&
@@ -444,6 +455,10 @@ private final class ParcelBGTaskCompletion {
             }) else { return nil }
             let previous = current
             TrackMerge.apply(to: &current, nodes: found.nodes, summary: found.latest, summaryStatus: found.summaryStatus)
+            if current.isPending && current.displayCode.isEmpty && !found.pickupCode.isEmpty {
+                current.code = found.pickupCode
+                current.codes = Array(([found.pickupCode] + current.codes).prefix(3))
+            }
             if !found.company.isEmpty { current.trackCompany = found.company }
             if !found.shipperCode.isEmpty { current.shipperCode = found.shipperCode }
             if !found.isCached { current.trackUpdatedAt = Date().timeIntervalSince1970 * 1000 }
@@ -479,7 +494,7 @@ private final class ParcelBGTaskCompletion {
             let last = UserDefaults.standard.double(forKey: "native.sync.success.fengchao." + account.id)
             if now - last >= 1800 { jobs.append(("fengchao", account.id)) }
         }
-        if (NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured),
+        if (!listAccounts.isEmpty || NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured),
            ParcelStore.shared.snapshot.parcels.contains(where: {
                $0.type == "delivery" && ($0.isPending || $0.isTransit)
            }) {
