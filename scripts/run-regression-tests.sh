@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v swiftc >/dev/null
 command -v node >/dev/null
+node Tests/SFRoutePageTests.mjs
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 run_swift() {

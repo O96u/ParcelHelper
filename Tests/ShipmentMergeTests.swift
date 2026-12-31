@@ -87,6 +87,15 @@ enum PddSingleOrderReader {
                                         .domain: url.host!, .path: "/"])!]
     }
 }
+@MainActor enum SFRoutePage {
+    static var input: [String: Any] = [:]
+    static var output: [String: Any] = [:]
+    static func query(account: String, body: [String: Any]) async throws -> CarrierFeed.Object {
+        precondition(account == "sf-owner")
+        input = body
+        return output
+    }
+}
 @MainActor enum FixtureTransport {
     static var requests: [URLRequest] = []
     static var response: [String: Any] = [:]
@@ -135,10 +144,18 @@ enum PddSingleOrderReader {
         precondition(jdRequest.url?.host == "lop-proxy.jd.com" && jdRequest.httpMethod == "POST")
         let args = try JSONSerialization.jsonObject(with: jdRequest.httpBody!) as! [[String: Any]]
         precondition(args.first?["phoneLast4"] as? String == "1234")
-        FixtureTransport.response = sfTrace
-        let sfHit = try await NativeTracking.lookup("SF123456789", source: "sf", accountIDs: ["sf-owner"], backgroundOnly: true)
+        SFRoutePage.output = sfTrace
+        let sfHit = try await NativeTracking.lookup("SF123456789", source: "sf", phone: "6789", accountIDs: ["sf-owner"], backgroundOnly: true)
         precondition(sfHit.provider == "顺丰速运" && sfHit.owner == "sf-owner")
-        precondition(FixtureTransport.requests.last?.url?.path.hasSuffix("/waybill/SF123456789/detail") == true)
+        precondition(SFRoutePage.input["mobileLastFourDigits"] as? String == "6789")
+        precondition(SFRoutePage.input["waybillNos"] as? [String] == ["SF123456789"])
+        precondition(FixtureTransport.requests.count == 1)
+        FixtureTransport.response = ["code":0,"result":["data":[["waybillno":"SF123456789","waybillStatus":2],["waybillno":"SF111111111","waybillStatus":3]]]]
+        var sfWarnings: [String] = []
+        let batch = try await CarrierTransport.receive("sf", account:"sf-owner", pages:1, warnings:&sfWarnings)
+        precondition(batch.first?.tracks.first?.text == "已揽收" && batch.last?.tracks.isEmpty == true)
+        precondition(SFRoutePage.input["mobileLastFourDigits"] == nil)
+        SFRoutePage.output = ["code":0,"result":["unauthorizedWaybillNos":["SF123456789"]]]
         precondition(NativeTracking.history == ["JD123456789"])
         FixtureTransport.response = ["code": 0, "result": [:]]
         Sync.primary = ["data":["result":["mailNo":"SF123456789","detailList":[["desc":"已发往上海","time":"2026-01-05"]]]]]
@@ -146,6 +163,7 @@ enum PddSingleOrderReader {
             let fallback = try await NativeTracking.lookup("SF123456789", source:"sf", accountIDs:["sf-owner"], backgroundOnly:background)
             precondition(fallback.provider == "菜鸟" && fallback.nodes.count == 1)
         }
+        precondition(FixtureTransport.requests.last?.url?.path.hasSuffix("/waybill/SF123456789/detail") == true)
         Sync.calls = []
         Sync.primary = [:]
         FixtureTransport.response = ["code": 0, "result": ["waybillno":"SF123456789","waybillStatus":3]]

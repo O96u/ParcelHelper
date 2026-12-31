@@ -211,7 +211,7 @@ enum CarrierFeed {
         }
         let nodes = events.compactMap { event -> TrackNode? in
             guard matches(event), SyncJSON.str(event["hideStatus"]) != "1" else { return nil }
-            let text = SyncJSON.first(event, ["remark","descr","description"])
+            let text = SyncJSON.first(event, ["remark","descr","description","cxPackageMessage"])
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             guard !text.isEmpty else { return nil }
             return TrackNode(time: SyncJSON.first(event, ["scanDateTime","operateTime","time"]), text: text)
@@ -1306,6 +1306,29 @@ enum CarrierFeed {
 }
 
 @MainActor enum CarrierTransport {
+    static func sfRoutes(account: String, numbers: [String], tail: String = "") async throws -> CarrierFeed.Object {
+        let cooldown = ProviderCooldown("sf", account)
+        try cooldown.check()
+        let generation = ParcelAccounts.syncGeneration(account)
+        guard ParcelAccounts.canSync("sf", accountID: account), !numbers.isEmpty,
+              numbers.allSatisfy(SyncJSON.isMail) else { throw CancellationError() }
+        var body: [String: Any] = ["waybillNos": numbers, "language":"zh_CN", "mediaCode":"PC.OWF"]
+        if numbers.count == 1, tail.range(of: "^[0-9]{4}$", options: .regularExpression) != nil {
+            body["mobileLastFourDigits"] = tail
+        }
+        let root = try await SFRoutePage.query(account: account, body: body)
+        try Task.checkCancellation()
+        guard ParcelAccounts.canSync("sf", accountID: account),
+              generation == ParcelAccounts.syncGeneration(account) else { throw CancellationError() }
+        let payload = SyncJSON.dict(root["result"])
+        if let restricted = payload["restrictedWaybillNos"] as? [Any], !restricted.isEmpty {
+            _ = cooldown.limit()
+        }
+        if SyncJSON.str(root["code"]) == "121" { throw NativeSyncError.noLogin("顺丰登录已过期") }
+        guard SyncJSON.str(root["code"]) == "0" else { throw NativeSyncError.unavailable("顺丰轨迹暂不可用") }
+        return root
+    }
+
     static func fetch(_ platform: String, account: String, page: Int = 1, mail: String? = nil, tail: String = "") async throws -> CarrierFeed.Object {
         let sf = platform == "sf"
         guard sf || platform == "jdexpress", mail.map(SyncJSON.isMail) ?? true else {
@@ -1345,6 +1368,16 @@ enum CarrierFeed {
         guard current() else { throw CancellationError() }
         guard cookies.contains(where: { $0.name == (sf ? "loginUser" : "pt_key") }) else {
             throw NativeSyncError.noLogin(CarrierFeed.label(platform) + "需要重新登录")
+        }
+        if sf, let mail {
+            do {
+                let root = try await sfRoutes(account: account, numbers: [mail], tail: tail)
+                if !(try CarrierFeed.traces(root, platform: platform, mail: mail)).isEmpty { return root }
+            } catch is CancellationError { throw CancellationError() }
+            catch NativeSyncError.noLogin(let message) { throw NativeSyncError.noLogin(message) }
+            catch { /* The independent detail endpoint can still provide status. */ }
+            try cooldown.check()
+            guard current() else { throw CancellationError() }
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         req.httpShouldHandleCookies = false
@@ -1399,6 +1432,92 @@ enum CarrierFeed {
                 break
             }
         }
+        if platform == "sf" {
+            let numbers = results.filter { !["已签收","已退回","已取件"].contains($0.latest) }.map(\.mailNo)
+            for start in stride(from: 0, to: numbers.count, by: 20) {
+                let batch = Array(numbers.dropFirst(start).prefix(20))
+                do {
+                    let root = try await sfRoutes(account: account, numbers: batch)
+                    for index in results.indices where batch.contains(results[index].mailNo) {
+                        let nodes = try CarrierFeed.traces(root, platform: platform, mail: results[index].mailNo)
+                        results[index].tracks = nodes
+                        if let latest = nodes.first { results[index].latest = latest.text }
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    warnings.append("顺丰轨迹未完整读取，已保留收件列表")
+                    break
+                }
+            }
+        }
         return results
+    }
+}
+
+// Use the site's own route client in the account's isolated store. Never export
+// web signing credentials or send the phone suffix to another origin.
+@MainActor enum SFRoutePage {
+    static let script = #"""
+    (() => {
+      if (location.origin !== 'https://www.sf-express.com' || location.pathname !== '/chn/sc/waybill/list') return ''
+      if (window.__parcelSF) return window.__parcelSF.value
+      const loader = Object.keys(window).find(k => /webpackJsonp/i.test(k) && Array.isArray(window[k]))
+      if (!loader) return ''
+      if (!window.__parcelRequire) {
+        window[loader].push([['parcelSF'], {parcelSF: (_, exports, require) => { window.__parcelRequire = require }}, [['parcelSF']]])
+      }
+      const cache = window.__parcelRequire?.c
+      if (!cache) return ''
+      for (const mod of Object.values(cache)) {
+        let api
+        try {
+          api = Object.values(mod.exports || {}).find(v => typeof v?.queryRoutesSearch === 'function' && typeof v.queryRPDetail === 'function')
+        } catch { continue }
+        if (!api) continue
+        const state = window.__parcelSF = {value:''}
+        Promise.resolve().then(() => api.queryRoutesSearch(PARCEL_INPUT)).then(response => {
+          const result = response?.result || {}
+          state.value = JSON.stringify({code:response?.code, result:{
+            waybillRoutes:result.waybillRoutes || [],
+            restrictedWaybillNos:result.restrictedWaybillNos || [],
+            unauthorizedWaybillNos:result.unauthorizedWaybillNos || []
+          }})
+        }).catch(() => { state.value = '{}' })
+        break
+      }
+      return ''
+    })()
+    """#
+
+    static func query(account: String, body: [String: Any]) async throws -> CarrierFeed.Object {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = ParcelAccounts.websiteDataStore(for: account)
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        defer { web.stopLoading() }
+        let json = try JSONSerialization.data(withJSONObject: body)
+        let code = script.replacingOccurrences(of: "PARCEL_INPUT", with: String(decoding: json, as: UTF8.self))
+        web.load(URLRequest(url: URL(string: "https://www.sf-express.com/chn/sc/waybill/list")!, timeoutInterval: 7))
+        // A suspended WebKit process may never complete an evaluation.
+        // Poll the callback state so task expiration still cancels promptly.
+        let generation = ParcelAccounts.syncGeneration(account)
+        let deadline = Date().addingTimeInterval(8)
+        var pending = false
+        var value = ""
+        while Date() < deadline {
+            try await Task.sleep(for: .milliseconds(250))
+            guard ParcelAccounts.canSync("sf", accountID: account),
+                  generation == ParcelAccounts.syncGeneration(account) else { throw CancellationError() }
+            if !value.isEmpty {
+                if let root = try JSONSerialization.jsonObject(with: Data(value.utf8)) as? CarrierFeed.Object { return root }
+                break
+            }
+            guard !pending, web.url?.host == "www.sf-express.com", web.url?.scheme == "https" else { continue }
+            pending = true
+            web.evaluateJavaScript(code) { result, _ in
+                pending = false
+                value = result as? String ?? ""
+            }
+        }
+        throw NativeSyncError.unavailable("顺丰轨迹页暂不可用")
     }
 }
