@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import Security
 
 struct ShopSyncStatus: View {
     @AppStorage private var message: String
@@ -16,6 +17,34 @@ struct ShopSyncStatus: View {
 }
 
 enum DouyinMallSession {
+    struct Snapshot: Codable {
+        struct Field: Codable {
+            let name, value, domain: String
+            let expiry: Date
+        }
+        let account: String
+        let fields: [Field]
+
+        init(account: String, cookies: [HTTPCookie], now: Date = Date()) {
+            self.account = account
+            let limit = now.addingTimeInterval(7 * 86400)
+            fields = cookies.map {
+                Field(name: $0.name, value: $0.value, domain: $0.domain, expiry: min($0.expiresDate ?? limit, limit))
+            }
+        }
+
+        func restore(account: String, destination: String, consent: Bool, now: Date = Date()) -> [HTTPCookie] {
+            guard !account.isEmpty, self.account == account, consent else { return [] }
+            let cookies = fields.compactMap { field -> HTTPCookie? in
+                guard field.expiry > now else { return nil }
+                return HTTPCookie(properties: [.domain: field.domain, .path: "/", .secure: "TRUE",
+                    .name: field.name, .value: field.value, .expires: field.expiry])
+            }
+            return authorizedCookies(cookies, destination: destination, consent: consent)
+        }
+    }
+
+    static let listURL = "https://ec.ecombdapi.com/order/yata/orderListQuery"
     static func preference(_ account: String) -> String { "native.douyin.mallConsent." + account }
     static func enabled(_ account: String) -> Bool {
         !account.isEmpty && UserDefaults.standard.bool(forKey: preference(account))
@@ -36,6 +65,45 @@ enum DouyinMallSession {
             $0.path == "/" && !$0.value.isEmpty && ($0.expiresDate ?? .distantFuture) > Date()
         }
         return selected.contains { $0.name == "sessionid" } ? selected : []
+    }
+}
+
+@MainActor enum DouyinSessionVault {
+    private static func query(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.muxui.ParcelHelper.douyin.mall",
+         kSecAttrAccount as String: account]
+    }
+
+    static func clear(_ account: String) {
+        SecItemDelete(query(account) as CFDictionary)
+    }
+
+    static func load(_ account: String, destination: String = DouyinMallSession.listURL) -> [HTTPCookie] {
+        guard DouyinMallSession.enabled(account), DouyinMallSession.listing(destination) != nil else { return [] }
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let snapshot = try? JSONDecoder().decode(DouyinMallSession.Snapshot.self, from: data) else { return [] }
+        let cookies = snapshot.restore(account: account, destination: destination, consent: true)
+        if cookies.isEmpty { clear(account) }
+        return cookies
+    }
+
+    static func save(_ account: String, cookies: [HTTPCookie]) {
+        guard DouyinMallSession.enabled(account), !cookies.isEmpty,
+              let data = try? JSONEncoder().encode(DouyinMallSession.Snapshot(account: account, cookies: cookies)) else { return }
+        var request = query(account)
+        let attributes: [String: Any] = [kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            request.merge(attributes) { _, new in new }
+            status = SecItemAdd(request as CFDictionary, nil)
+        }
+        if status != errSecSuccess { ParcelRunLog.record("抖音", "本机钥匙串未能保存授权会话", level: "警告") }
     }
 }
 
@@ -100,6 +168,7 @@ struct ShopOrderReader: UIViewRepresentable {
         private var renewed = false
         private let generation: Int
         private var readCount = 0
+        private var savedSession = false
         init(_ reader: ShopOrderReader) {
             self.reader = reader
             self.generation = ParcelAccounts.syncGeneration(reader.accountID)
@@ -148,11 +217,20 @@ struct ShopOrderReader: UIViewRepresentable {
                 let account = reader.accountID
                 let consent = DouyinMallSession.enabled(account)
                 let cookies: [HTTPCookie]
+                var restored = false
                 if consent {
                     let page = URL(string: "https://www.douyin.com/")!
                     let saved = await WebCookieRequest.mtopCookies(for: page, accountID: account)
                     guard current, DouyinMallSession.enabled(account) else { replyHandler(nil, "cancelled"); return }
-                    cookies = DouyinMallSession.authorizedCookies(saved, destination: address, consent: consent)
+                    let live = DouyinMallSession.authorizedCookies(saved, destination: address, consent: consent)
+                    restored = live.isEmpty
+                    cookies = restored ? DouyinSessionVault.load(account, destination: address) : live
+                    if !restored && !savedSession {
+                        let previous = DouyinSessionVault.load(account)
+                        if previous.first(where: { $0.name == "sessionid" })?.value != live.first(where: { $0.name == "sessionid" })?.value {
+                            DouyinSessionVault.clear(account)
+                        }
+                    }
                     guard !cookies.isEmpty else { replyHandler(["status": 401, "raw": ""], nil); return }
                 } else {
                     cookies = await WebCookieRequest.mtopCookies(for: url, accountID: account)
@@ -186,6 +264,18 @@ struct ShopOrderReader: UIViewRepresentable {
                     guard current, consent == DouyinMallSession.enabled(account),
                           let http = response as? HTTPURLResponse, http.url == url, data.count <= 8_000_000,
                           let raw = String(data: data, encoding: .utf8) else { replyHandler(nil, "invalid response"); return }
+                    if consent {
+                        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        let code = (object?["status_code"] ?? object?["code"] ?? object?["st"]).map { String(describing: $0) }
+                        if http.statusCode == 401 || ["401", "250000002", "10001010A"].contains(code ?? "") {
+                            DouyinSessionVault.clear(account)
+                            savedSession = false
+                        } else if listing, http.statusCode == 200, code == "0",
+                                  let payload = object?["data"], !(payload is NSNull), !restored, !savedSession {
+                            DouyinSessionVault.save(account, cookies: cookies)
+                            savedSession = true
+                        }
+                    }
                     replyHandler(["status": http.statusCode, "raw": raw], nil)
                 } catch { replyHandler(nil, "network error") }
             }

@@ -1,6 +1,6 @@
 const api = 'https://api.github.com/repos/O96u/ParcelHelper/issues';
 const categories = new Set(['同步异常','物流状态','取件码','登录授权','卡顿或崩溃','功能建议','其他']);
-const platforms = new Set(['通用','淘宝','菜鸟','京东','拼多多','丰巢','小米快递聚合','华为商城','小米商城','抖音商城','快递鸟','快递100','免费物流查询','其他']);
+const platforms = new Set(['通用','淘宝','菜鸟','京东','拼多多','丰巢','小米快递聚合','华为商城','小米商城','抖音商城','快递鸟','快递100','其他']);
 const reply = (status, number) => Response.json(number ? {number} : {}, {status});
 function clean(s) {
   return s.replace(/(?:(?:验证码|取件码|提货码|运单号|订单号)\s*[:：=为]?\s*(?=[A-Za-z0-9])|(?:cookie|authorization|bearer|token|密码|收件人|收货人|姓名|电话|手机号码?|地址))\s*[:：=为]?\s*[^\n，。；]+/gi,'[已隐藏]')

@@ -14,6 +14,8 @@ struct NativeTrackSearchPage: View {
     @State private var history: [String] = NativeTracking.history()
     @State private var errorNotice: String?
     @State private var manualAdd = false
+    @State private var lookupOwner: String?
+    @State private var ownerGeneration = 0
     private let blue = Color(red:47/255,green:123/255,blue:246/255)
 
     var body: some View {
@@ -52,6 +54,8 @@ struct NativeTrackSearchPage: View {
                 .padding(14)
                 .background(Color(uiColor:.secondarySystemGroupedBackground),
                             in:RoundedRectangle(cornerRadius:19))
+                Text("优先使用默认淘宝账号查询菜鸟物流，查不到时尝试已配置的快递鸟和快递100。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button(action:search) {
                     HStack {
                         Spacer()
@@ -194,7 +198,12 @@ struct NativeTrackSearchPage: View {
         Task {
             defer { loading=false }
             do {
-                result=try await NativeTracking.lookup(mail,shipperCode:shipperCode,phone:phoneTail)
+                let account = ParcelAccounts.activeID(for: "taobao")
+                let generation = ParcelAccounts.syncGeneration(account)
+                let found = try await NativeTracking.lookup(mail, shipperCode: shipperCode, phone: phoneTail, accountIDs: [account])
+                lookupOwner = found.provider == "菜鸟" ? account : nil
+                ownerGeneration = generation
+                result = found
                 history=NativeTracking.history()
             } catch {
                 errorNotice=error.localizedDescription
@@ -209,6 +218,17 @@ struct NativeTrackSearchPage: View {
         var item=store.snapshot.parcels.first {
             ($0.mailNo ?? "").caseInsensitiveCompare(r.mailNo) == .orderedSame
         } ?? Parcel()
+        if let owner = lookupOwner {
+            guard ParcelAccounts.canSync("taobao", accountID: owner),
+                  ParcelAccounts.syncGeneration(owner) == ownerGeneration else {
+                errorNotice = "查询账号已变化，请重新查询"
+                return
+            }
+            var linked = item.linkedAccounts ?? []
+            if !linked.contains(owner) { linked.append(owner) }
+            item.linkedAccounts = linked
+            item.retainedLocally = true
+        }
         item.mailNo=r.mailNo
         if !r.company.isEmpty { item.trackCompany=r.company }
         if !r.shipperCode.isEmpty { item.shipperCode=r.shipperCode }
@@ -217,8 +237,6 @@ struct NativeTrackSearchPage: View {
         if !r.receiverAddress.isEmpty { item.receiverAddress=r.receiverAddress }
         item.trackUpdatedAt=Date().timeIntervalSince1970*1000
         if item.source == nil {
-            // Preserve the successful backend's provenance. A free/public
-            // lookup must never be presented as a KDniao-authenticated item.
             let source: (id: String, name: String)
             switch r.provider {
             case "快递鸟": source = ("kdniao", "快递鸟")
@@ -227,7 +245,7 @@ struct NativeTrackSearchPage: View {
             case "拼多多": source = ("pdd", "拼多多")
             default:
                 source = r.provider.hasPrefix("快递100") ?
-                    ("kuaidi100", "快递100") : ("public", "公开物流查询")
+                    ("kuaidi100", "快递100") : ("manual", "手动添加")
             }
             item.source = source.id
             item.srcApp = SourceApp(id: source.id, name: source.name)

@@ -107,14 +107,6 @@ struct NativeTrackLookup {
     }
 
     static var isConfigured:Bool { !get("businessID").isEmpty && !get("apiKey").isEmpty }
-    // A documented public no-key tracking endpoint can disappear or throttle.
-    // Do not send cookies or recipient phone numbers to public fallback APIs.
-    private static let publicFallbackKey = "native.track.publicFallback.enabled"
-    nonisolated static let publicTLSIssueKey = "native.track.publicFallback.lastTLSIssue"
-    static var publicFallbackEnabled: Bool {
-        get { (UserDefaults.standard.object(forKey: publicFallbackKey) as? Bool) ?? false }
-        set { UserDefaults.standard.set(newValue, forKey: publicFallbackKey) }
-    }
     static var isKuaidi100Configured: Bool {
         !get("kuaidi100Customer").isEmpty && !get("kuaidi100Key").isEmpty
     }
@@ -139,8 +131,6 @@ struct NativeTrackLookup {
         "EMS": "ems", "JD": "jd", "DBWL": "debangwuliu",
         "HTKY": "huitongkuaidi"
     ]
-    private static var publicLastAttempt: [String: Date] = [:]
-    private static var publicSuccessCache: [String: (Date, NativeTrackLookup)] = [:]
     // Kuaidi100's realtime API documents at least 30 minutes between
     // queries for the same waybill. Cache success and suppress repeats.
     private static var kuaidi100LastAttempt: [String: Date] = [:]
@@ -360,24 +350,6 @@ struct NativeTrackLookup {
             }
         }
 
-        try Task.checkCancellation()
-        if publicFallbackEnabled {
-            do {
-                let found = try await publicLookup(mail, bypassCache: bypassCache)
-                try Task.checkCancellation()
-                if usable(found) {
-                    ParcelRunLog.record("公开查询", "备用查询成功：节点 \(found.nodes.count) 条")
-                    if !backgroundOnly { remember(mail) }
-                    return found
-                }
-                retain(found)
-                ParcelRunLog.record("公开查询", "轨迹较旧或为空，继续尝试其他已启用来源")
-            } catch {
-                ParcelRunLog.record("公开查询", error.localizedDescription, level: "警告")
-                failures.append("公开接口：" + error.localizedDescription)
-            }
-        }
-
         // A verified first-party status is more useful than an error when
         // none of the backup providers supplies a full event timeline.
         try Task.checkCancellation()
@@ -392,10 +364,10 @@ struct NativeTrackLookup {
         if let sourceFailure { throw sourceFailure }
         let detail = failures.isEmpty ? "" :
             "；" + failures.prefix(3).joined(separator: "；")
-        if !publicFallbackEnabled && !isConfigured && !isKuaidi100Configured {
+        if !isConfigured && !isKuaidi100Configured {
             if newerThan != nil { throw NativeSyncError.unavailable("来源平台未返回有效数据，请检查账号授权或稍后重试。") }
             throw NativeSyncError.unavailable(
-                "当前平台暂无有效轨迹，可在「账号授权」配置物流 API 或开启免费查询。")
+                "当前平台暂无有效轨迹，请检查菜鸟登录状态，或在「账号授权」配置快递鸟、快递100。")
         }
         throw NativeSyncError.unavailable(
             "暂未查到物流轨迹" + detail)
@@ -587,95 +559,5 @@ struct NativeTrackLookup {
         case "2", "203", "204": return .exception
         default: return nil
         }
-    }
-
-    // Publicly documented free endpoint. As third-party availability is not
-    // guaranteed, throttle it independently and accept ONLY matching
-    // waybill numbers plus timestamped textual tracking events.
-    // Docs: https://api.aa1.cn/doc/szx-express-tracking.html
-    private static func publicLookup(_ mail: String, bypassCache: Bool) async throws -> NativeTrackLookup {
-        if !bypassCache, let cached = publicSuccessCache[mail],
-           Date().timeIntervalSince(cached.0) < 180 {
-            var data = cached.1
-            data.provider = "公开接口（短时缓存）"
-            return data
-        }
-        if let previous = publicLastAttempt[mail],
-           Date().timeIntervalSince(previous) < 180 {
-            throw NativeSyncError.unavailable("免费接口限频中，请稍后查询")
-        }
-        publicLastAttempt[mail] = Date()
-        var parts = URLComponents(string:
-            "https://api.dev.songzixian.com/api/express/tracking")!
-        parts.queryItems = [
-            .init(name: "dataSource", value: "nationwide_express"),
-            .init(name: "trackingNumber", value: mail)
-        ]
-        guard let url = parts.url, url.host == "api.dev.songzixian.com" else {
-            throw NativeSyncError.badResponse("公开接口地址异常")
-        }
-        var req = URLRequest(url: url,
-                             cachePolicy: .reloadIgnoringLocalCacheData,
-                             timeoutInterval: 10)
-        req.httpShouldHandleCookies = false
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 10
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch let error as URLError {
-            if error.code == .cancelled { throw error }
-            // Never bypass HTTPS certificate validation or downgrade to HTTP.
-            let tlsCodes: [URLError.Code] = [
-                .secureConnectionFailed, .serverCertificateUntrusted,
-                .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
-                .serverCertificateNotYetValid, .clientCertificateRejected
-            ]
-            if tlsCodes.contains(error.code) {
-                let message = error.code == .serverCertificateHasBadDate ?
-                    "免费查询服务的 HTTPS 证书有效期异常" : "免费查询服务的 HTTPS 验证失败"
-                UserDefaults.standard.set(message, forKey: publicTLSIssueKey)
-                throw NativeSyncError.unavailable(message)
-            }
-            throw NativeSyncError.unavailable("免费接口网络不可用")
-        }
-        UserDefaults.standard.removeObject(forKey: publicTLSIssueKey)
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 200, data.count < 500_000,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (json["code"] as? Int) == 200,
-              let payload = json["data"] as? [String: Any] else {
-            throw NativeSyncError.unavailable("公开接口暂不可用")
-        }
-        guard let responseMail = payload["trackingNumber"] as? String,
-              responseMail.caseInsensitiveCompare(mail) == .orderedSame else {
-            throw NativeSyncError.badResponse("公开接口返回运单号不匹配")
-        }
-        let nodes = (payload["trackingDetails"] as? [[String: Any]] ?? [])
-            .compactMap { node -> TrackNode? in
-                let text = node["description"] as? String ?? ""
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return nil
-                }
-                return TrackNode(time: node["time"] as? String ?? "", text: text)
-            }
-            .sorted { $0.time > $1.time }
-        guard !nodes.isEmpty else {
-            throw NativeSyncError.unavailable("公开接口暂无物流轨迹")
-        }
-        let result = NativeTrackLookup(mailNo: mail,
-            company: payload["courierName"] as? String ?? "",
-            shipperCode: payload["courierCode"] as? String ?? "",
-            latest: nodes[0].text, nodes: Array(nodes.prefix(60)),
-            provider: "公开接口（Songzixian）")
-        publicSuccessCache[mail] = (Date(), result)
-        return result
     }
 }

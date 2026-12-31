@@ -26,6 +26,18 @@ struct DouyinMallSessionTests {
         precondition(allowed(list, true) == ["sessionid"] && allowed(detail, true) == ["sessionid"])
         precondition(DouyinMallSession.authorizedCookies([cookie("sid_tt")], destination: list, consent: true).isEmpty)
         precondition(DouyinMallSession.preference("one") != DouyinMallSession.preference("two"))
+        let now = Date()
+        let snapshot = DouyinMallSession.Snapshot(account: "one", cookies: sample, now: now)
+        let restored = try! JSONDecoder().decode(DouyinMallSession.Snapshot.self, from: JSONEncoder().encode(snapshot))
+        let tomorrow = now.addingTimeInterval(86400)
+        precondition(restored.restore(account: "one", destination: list, consent: true, now: tomorrow).map(\.name) == ["sessionid"])
+        precondition(restored.restore(account: "two", destination: list, consent: true).isEmpty)
+        precondition(restored.restore(account: "one", destination: other, consent: true).isEmpty)
+        precondition(restored.restore(account: "one", destination: detail, consent: false).isEmpty)
+        precondition(restored.restore(account: "one", destination: list, consent: true, now: now.addingTimeInterval(7 * 86400)).isEmpty)
+        let short = DouyinMallSession.Snapshot(account: "one", cookies: [cookie("sessionid", expires: now.addingTimeInterval(60))])
+        precondition(short.restore(account: "one", destination: list, consent: true, now: tomorrow).isEmpty)
+        print("PASS: overnight restoration, expiry and account isolation")
         print("PASS: per-account Douyin consent, restricted destinations and minimal session fields")
     }
 }

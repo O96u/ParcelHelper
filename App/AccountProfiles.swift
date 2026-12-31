@@ -161,6 +161,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func hasSession(_ platform: String, accountID: String) async -> Bool {
         let kind = canonical(platform)
         if kind == "fengchao" { return NativeFengchao.hasSession(for: accountID) }
+        if kind == "douyin" && !DouyinSessionVault.load(accountID).isEmpty { return true }
         if kind == "pdd" && !PddSessionVault.token(for: accountID).isEmpty { return true }
         let domain: String
         let names: Set<String>
@@ -196,6 +197,7 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         defer { unlinking.remove(account.id) }
         invalidateSync(account.id)
         if account.platform == "douyin" {
+            DouyinSessionVault.clear(account.id)
             UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
         }
         // Capture selection BEFORE removing a UUID profile: after removal,
@@ -664,12 +666,13 @@ private struct DouyinMallPermission: View {
         Toggle("授权此账号查询抖音商城", isOn: Binding(
             get: { allowed },
             set: { value in
+                if !value { DouyinSessionVault.clear(accountID) }
                 allowed = value
                 AccountQueryState.waiting.save("douyin", accountID)
                 ParcelAccounts.invalidateSync(accountID)
             }
         ))
-        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。可随时关闭。开启后请点同步。")
+        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。查询成功后，必要会话仅保存在本机钥匙串，最长 7 天，到期或关闭授权后清除。开启后请点同步。")
             .font(.caption).foregroundStyle(.secondary)
     }
 }
@@ -977,6 +980,7 @@ struct MultiAccountPage: View {
                         ParcelAccounts.invalidateSync(account.id)
                     }
                     if kind == "douyin" {
+                        DouyinSessionVault.clear(account.id)
                         UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
                     }
                     loginAccount = account

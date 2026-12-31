@@ -131,7 +131,7 @@ import UIKit
 
     private static func refreshSubscriptions(force: Bool) async -> Int {
         let store = ParcelStore.shared
-        let fallbackAvailable = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled
+        let fallbackAvailable = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         let candidates = store.snapshot.parcels.filter { parcel in
             let source = parcel.source ?? ""
             let key = "native.subscription.at." + parcel.uuid

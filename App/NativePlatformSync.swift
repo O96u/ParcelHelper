@@ -1129,14 +1129,14 @@ enum SyncJSON {
                                onPddFailure: ((String, NativeSyncError) -> Void)? = nil) async -> NativeTrackLookup? {
         // A linked station may be the only source of the code, while a
         // different account or platform holds the complete route.
-        let manual = source == nil || source == ""
+        let manual = ["", "manual", "clipboard", "public", "publictracking", "kdniao", "kuaidi100"].contains(source ?? "")
         func candidates(_ platform: String, allowed: Bool) -> [String] {
             if accountIDs.isEmpty { return allowed ? [ParcelAccounts.activeID(for: platform)] : [] }
             return accountIDs.filter { ParcelAccounts.canSync(platform, accountID: $0) }
         }
-        let pdd = candidates("pdd", allowed: manual || source == "pdd")
+        let pdd = candidates("pdd", allowed: source == "pdd")
         let taobao = candidates("taobao", allowed: manual || source == "taobao" || source == "cainiao")
-        let firstPdd = source != "taobao" && source != "cainiao"
+        let firstPdd = !manual && source != "taobao" && source != "cainiao"
         var best: NativeTrackLookup?
         var bestDate: Date?
         var pickup = ""

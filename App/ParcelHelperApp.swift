@@ -318,7 +318,7 @@ private final class ParcelBGTaskCompletion {
         let discovery = !listAccounts.isEmpty || NativeMiExpress.hasSession || ParcelAccounts.accounts(for: "fengchao").contains {
             NativeFengchao.hasSession(for: $0.id)
         }
-        let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled
+        let tracking = NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured
         guard discovery || (tracking && activity != .idle) else {
             scheduling = false
             cancelScheduled()
@@ -414,8 +414,7 @@ private final class ParcelBGTaskCompletion {
     }
 
     private static func refreshOneExistingWaybill() async -> Bool? {
-        guard NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured ||
-              NativeTracking.publicFallbackEnabled else { return nil }
+        guard NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured else { return nil }
         let candidates = ParcelStore.shared.snapshot.parcels.filter {
             $0.type == "delivery" && ($0.isTransit || $0.isPending) &&
             ForegroundPolicy.due(UserDefaults.standard.double(forKey: "native.subscription.at." + $0.uuid), after: 1800) &&
@@ -480,7 +479,7 @@ private final class ParcelBGTaskCompletion {
             let last = UserDefaults.standard.double(forKey: "native.sync.success.fengchao." + account.id)
             if now - last >= 1800 { jobs.append(("fengchao", account.id)) }
         }
-        if (NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured || NativeTracking.publicFallbackEnabled),
+        if (NativeTracking.isConfigured || NativeTracking.isKuaidi100Configured),
            ParcelStore.shared.snapshot.parcels.contains(where: {
                $0.type == "delivery" && ($0.isPending || $0.isTransit)
            }) {

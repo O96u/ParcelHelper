@@ -607,7 +607,7 @@ struct ParcelUpdatePage: View {
         "jd": "京东", "taobao": "淘宝", "cainiao": "菜鸟",
         "pdd": "拼多多", "fengchao": "丰巢", "mi": "小米",
         "vmall": "华为商城", "mistore": "小米商城", "douyin": "抖音", "kdniao": "快递鸟",
-        "kuaidi100": "快递100", "publictracking": "免费物流查询",
+        "kuaidi100": "快递100",
         "sf": "顺丰", "zto": "中通", "yto": "圆通",
         "sto": "申通", "jtexpress": "极兔", "ems": "邮政"
     ]
@@ -618,7 +618,7 @@ struct ParcelUpdatePage: View {
         // Do not replace fragments of real tracking identifiers or URLs.
         // Match standalone internal platform keys only (case-insensitive).
         let tokens: [(String, String)] = [
-            ("publictracking", "免费物流查询"), ("kuaidi100", "快递100"),
+            ("kuaidi100", "快递100"),
             ("fengchao", "丰巢"), ("cainiao", "菜鸟"),
             ("taobao", "淘宝"), ("kdniao", "快递鸟"),
             ("douyin", "抖音"), ("jtexpress", "极兔"),

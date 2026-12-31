@@ -171,6 +171,12 @@ enum ParcelRunLog {
             precondition(Sync.calls == (owner.source == "taobao" ? ["shop", "friend:station1"] : ["buyer:order2", "friend:station1"]))
         }
         Sync.primary = ["data": ["result": ["mailNo": mail, "detailList": [["desc": "快件已发往上海", "time": "2025-01-01 12:00:00"]]]]]
+        Sync.calls = []
+        _ = await Sync.lookupShipment(mail, source: "manual")
+        precondition(Sync.calls == ["unlinked"])
+        Sync.calls = []
+        _ = await Sync.lookupShipment(mail)
+        precondition(Sync.calls == ["unlinked"])
         let joined = await Sync.lookupShipment(mail, source: "pdd", accountIDs: ["buyer","shop"],
             pddLookups: ["buyer": PddStationReference(orderSN: "order2", sourceType: "", hasPickupCode: false)])
         precondition(joined?.nodes.count == 2 && joined?.nodes.first?.text == "已签收")
