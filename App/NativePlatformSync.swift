@@ -40,6 +40,7 @@ struct NativeSyncParcel: Sendable {
     var summaryStatus: TrackingStatus? = nil
     var tracks: [TrackNode] = []
     var arrived: Bool = false
+    var emptyCainiaoDetail = false
     var providerEvent: Date? = nil
     var orderDate: Date? = nil
     var arrivalTime: Double? = nil
@@ -74,6 +75,11 @@ enum SyncJSON {
         let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return (8...40).contains(s.count) &&
                s.range(of: #"^[A-Za-z0-9-]+$"#, options: .regularExpression) != nil
+    }
+    // Distinguish a successful, explicitly empty payload from a failed request.
+    static func emptyCainiaoDetail(_ item: [String: Any]) -> Bool {
+        guard let rows = item["detailList"] as? [Any], rows.isEmpty else { return false }
+        return first(item, ["status", "packageStatus", "latestStatus", "logisticsStatus"]).isEmpty
     }
     static func cainiaoPickup(station: [String: Any], feature: [String: Any]) -> String {
         for key in ["authCode", "auth_code", "showPickupCode", "show_pickup_code", "pickUpCode", "pickupCode"] {
@@ -365,7 +371,7 @@ enum SyncJSON {
                     // record for the same mail number. Keep that record
                     // eligible for a Cainiao status recheck.
                     return (source == "cainiao" || source == "taobao") && belongs &&
-                        (parcel.isPending || parcel.isTransit) &&
+                        (parcel.isPending || parcel.isTransit || parcel.lifecycle == .unknown) &&
                         SyncJSON.isMail(mail) && !seen.contains(mail.uppercased())
                 }.sorted { $0.uuid < $1.uuid }
                 let cursorKey = "native.cainiao.missingTrackCursor." + selected
@@ -375,10 +381,11 @@ enum SyncJSON {
                     try Task.checkCancellation()
                     guard let mail = parcel.mailNo,
                           let detail = await cainiaoTrack(mail, accountID: selected),
-                          !detail.nodes.isEmpty || !detail.status.isEmpty else { continue }
+                          !detail.nodes.isEmpty || !detail.status.isEmpty || detail.empty else { continue }
                     var updated = NativeSyncParcel(source: "cainiao")
                     updated.accountID = selected
                     updated.mailNo = mail
+                    updated.emptyCainiaoDetail = detail.empty
                     updated.company = detail.company
                     updated.tracks = detail.nodes
                     updated.summaryStatus = detail.summaryStatus
@@ -476,6 +483,7 @@ enum SyncJSON {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: prefix, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let locker = TrackMerge.lockerCode(trimmed) { return locker }
         let garbage = ["needsms", "need sms", "none", "null", "undefined",
                        "待出码", "待生成", "暂无", "无", "--", "—", "/", "0"]
         guard !garbage.contains(trimmed.lowercased()),
@@ -631,6 +639,27 @@ enum SyncJSON {
             // Existing records still receive completed/signed tracking updates.
             let finishedOrder = ShipmentImport.finishedOrder(row.orderStatus)
                 || (row.orderStatus.contains("已签收") && !wasArrived)
+            if row.source == "cainiao", !wasArrived, row.tracks.isEmpty, trackingStatus == nil {
+                let generic = ShipmentImport.genericTransit(row.latest)
+                if row.emptyCainiaoDetail && (generic || !ShipmentImport.movingEvidence(row.latest)) {
+                    // Reclassify only an uncorroborated Cainiao placeholder.
+                    // Do not erase a real scan, a terminal state or another platform's data.
+                    if var old = byMail, old.source == "cainiao", old.isTransit,
+                       old.trackNodes.isEmpty, old.allOrderIDs.isEmpty, old.retainedLocally != true,
+                       ShipmentImport.genericTransit(old.trackLatest ?? ""),
+                       let index = mailIndex[normalizedMail] {
+                        old.trackLatest = nil
+                        working[index] = old
+                        pendingWrites.append(old)
+                        SyncProgress.shared.changed(old.uuid, new: false)
+                        changed += 1
+                        updated += 1
+                    }
+                    continue
+                }
+                if generic, previous?.lifecycle == .unknown { continue }
+                if previous != nil && !ShipmentImport.movingEvidence(row.latest) { continue }
+            }
             if previous == nil && row.source == "cainiao" && !wasArrived {
                 let hasMovement = ShipmentImport.movingEvidence(row.latest) || ShipmentImport.movingEvidence(newestTrack)
                 let genericOnly = row.tracks.isEmpty && row.providerEvent == nil && row.company.isEmpty &&

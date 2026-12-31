@@ -56,6 +56,17 @@ const existing = (store,origin='https://mobile.yangkeduo.com') =>
   read(detail,{rawData:{store}},'运单号：SF123456789','/goods_express.html',[],async()=>null,origin,'SF123456789');
 const withBox=await read(detail,{__phCabinet:matchingCabinet,rawData:{store:{shipping:{trackingNumber:'SF123456789'}}}});
 assert.equal(withBox.pickupCode,'9-23-45');
+for(const code of ['2号柜123456','12号柜 123456','A区3号柜123456','1-2-3456','123456']){
+  const row=await existing({shipping:{trackingNumber:'SF123456789'},cabinetData:{code}});
+  assert.equal(row.pickupCode,code.replaceAll(' ',''));
+}
+const pcRoute=async traces=>existing({shipping:{trackingNumber:'SF123456789',traces}});
+const older={timestamp:1799999000,info:'待取件',pc:'1号柜111111'};
+const newer={timestamp:1800000000,info:'待取件',pc:'2号柜123456'};
+assert.equal((await pcRoute([older,newer])).pickupCode,'2号柜123456');
+assert.equal((await pcRoute([older,{...newer,info:'已取件'}])).pickupCode,'');
+assert.equal((await pcRoute([{...newer,trackingNumber:'SF999999999'}])).pickupCode,'');
+assert.equal((await pcRoute([{...newer,pc:'2号柜13800000000'}])).pickupCode,'');
 const sibling = {trackingNumber:'SF999999999',traces:[{info:'运输中'}]};
 assert.equal((await existing({shipping:sibling})).mailNo,'');
 assert.equal((await existing({shipping:{orderSn:'261229-123457',trackingNumber:'SF123456789'}})).mailNo,'');

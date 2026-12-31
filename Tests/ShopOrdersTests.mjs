@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const source=fs.readFileSync('App/ShopOrderReader.swift','utf8');
 const js=source.split('static let script = #"""')[1].split('"""#')[0];
-async function run(platform, reply, start=0, origin, body='', bridge=null) {
+async function run(platform, reply, start=0, origin, body='', bridge=null,nativeFirst=false) {
   const window={}; window.top=window;
   if(bridge)window.webkit={messageHandlers:{shopRead:{postMessage:bridge}}};
   const calls=[];
-  const context={window,platform,start,document:{cookie:'CSRF-TOKEN=fixture',body:{innerText:body}},
+  const context={window,platform,start,nativeFirst,document:{cookie:'CSRF-TOKEN=fixture',body:{innerText:body}},
     location:{origin:origin??(platform==='vmall'?'https://m.vmall.com':platform==='mistore'?'https://m.mi.com':'https://www.douyin.com')},
     URLSearchParams,AbortController,setTimeout,clearTimeout,
     fetch:async (url,options)=>{
@@ -163,3 +163,23 @@ assert.equal(result.rows.length,0);
 assert.ok(result.error);
 console.log('PASS: Huawei split shipments, exclusions, account expiry and origin checks');
 console.log('PASS: Xiaomi Store and Douyin orders, rotation, split shipments, origin and auth failures');
+
+let directCalls=0;
+result=await run('douyin',()=>assert.fail('unexpected web request'),0,undefined,'',async ({url})=>{
+  directCalls++;
+  if(url.includes('orderListQuery'))return {status:200,raw:JSON.stringify({status_code:0,data:[{order_id:id,status:'待收货'}]})};
+  return {status:200,raw:JSON.stringify({status_code:0,data:{order_id:id,trackingno:'ST123456789',data:[{context:'运输中'}]}})};
+},true);
+assert.ok(directCalls>1);
+assert.equal(result.calls.length,0);
+assert.equal(result.rows[0].mail,'ST123456789');
+assert.match(result.diagnostic,/HTTP 200，业务码 0/);
+assert.doesNotMatch(result.diagnostic,/ST123456789/);
+for(const status of [401,403,429]){
+  let attempts=0;
+  const failed=await run('douyin',()=>null,0,undefined,'',async()=>{attempts++;return {status,raw:''}},true);
+  assert.equal(attempts,1);
+  assert.equal(failed.calls.length,0);
+  assert.ok(failed.error);
+}
+console.log('PASS: Douyin authorized native-first list, details, login and rate limits');

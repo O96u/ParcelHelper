@@ -15,6 +15,11 @@ private enum PddCabinet {
     static let script = #"""
     (function(){
       if(location.origin!=='https://mobile.yangkeduo.com'||window.top!==window)return;
+      function pickup(value){
+        const code=String(value||'').replace(/^取件码[:：\s]*/,'').trim();
+        if(/^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}$/.test(code))return code.replace(/\s/g,'');
+        return /^[A-Za-z0-9][A-Za-z0-9_-]{1,19}$/.test(code)&&/\d/.test(code)?code:'';
+      }
       const station=/^\/mdkd\/package\/?$/.test(location.pathname);
       if(!station&&location.pathname!=='/goods_express.html')return;
       const page=new URL(location.href), order=page.searchParams.get('order_sn');
@@ -38,10 +43,10 @@ private enum PddCabinet {
               if(!item||['1','2'].includes(String(item.pickup_status??item.pickupStatus)))continue;
               if([item.is_return,item.is_reverse,item.isReturn,item.is_return_shipping].some(v=>/^(1|true)$/i.test(String(v)))||
                  /退货|退回|寄回|逆向|上门取件|RETURN|REVERSE/i.test([item.shipping_type,item.package_type,item.status_desc,item.shipping_status_desc,item.pickup_status_desc].join(' ')))continue;
-              const code=String(item.pick_code||item.pickCode||item.pickup_code||'').replace(/^取件码[:：\s]*/,'').trim();
+              const code=pickup(item.pick_code||item.pickCode||item.pickup_code||item.pickupCode);
               rows.push({mail:String(item.tracking_number||item.trackingNumber||'').trim().toUpperCase(),
                 sn:String(item.order_sn||item.orderSn||''),station:String(group.station_name||'').slice(0,100),
-                code:/^[A-Za-z0-9][A-Za-z0-9_-]{1,19}$/.test(code)&&/\d/.test(code)?code:''});
+                code});
               if(rows.length>=200)break;
             }
             if(rows.length>=200)break;
@@ -50,8 +55,8 @@ private enum PddCabinet {
           return;
         }
         const data=json?.result||json?.data?.result||json?.data;
-        const code=String(data?.code||'').trim();
-        if(!/^[A-Za-z0-9][A-Za-z0-9_-]{2,15}$/.test(code)||!/\d/.test(code))return;
+        const code=pickup(data?.code);
+        if(!code)return;
         const sn=String(data.order_sn||data.orderSn||u.searchParams.get('order_sn')||'');
         if(sn&&sn!==order)return;
         const mail=String(data.tracking_number||data.trackingNumber||data.mailNo||u.searchParams.get('tracking_number')||'').trim().toUpperCase();
@@ -154,7 +159,7 @@ struct PddOrderSyncPage: View {
 
     @MainActor fileprivate static func shipment(_ order: PddDetectedOrder, selected: String) -> NativeSyncParcel? {
         let mail = order.trackingNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-        let code = order.pickupCode ?? ""
+        let code = NativeParcelSync.normalizedCode(order.pickupCode ?? "")
         guard mail.range(of: #"^[A-Za-z0-9-]{8,40}$"#, options: .regularExpression) != nil ||
                 (!code.isEmpty && !(order.station ?? "").isEmpty) else { return nil }
         var p = NativeSyncParcel(source: "pdd")
@@ -883,11 +888,36 @@ private struct PddOrdersWebView: UIViewRepresentable {
             sh=findShipping(raw,0)||findShipping(window.__INITIAL_STATE__,0)||findShipping(nextState(),0)||sh;
           }
           var primary=trace.shipping||store.shipping;
-          var cabinet=target&&primary!==sh?{}:(store.cabinetData||store.cabinet_data||{}),body=document.body&&document.body.innerText||'';
+          var cabinet=sh.cabinetData||sh.cabinet_data||(target&&primary!==sh?{}:(trace.cabinetData||trace.cabinet_data||store.cabinetData||store.cabinet_data||{})),body=document.body&&document.body.innerText||'';
           function string(x){return x==null?'':String(x)}
           var mail=string(sh.trackingNumber||sh.tracking_number||sh.mailNo||sh.mail_no||'');
           if(!target&&!mail){var m=body.match(/(?:运单号|快递单号|物流单号)[:：\s]*([A-Za-z0-9-]{8,})/);if(m)mail=m[1]}
           var route=[sh.traces,sh.traceList,sh.trace_list].find(x=>Array.isArray(x)&&x.length)||[];
+          function eventTime(t){
+            const value=string(t.timestamp||t.time||t.displayTime||t.display_time);
+            return /^\d{10,13}$/.test(value)?Number(value)*(value.length===10?1000:1):Date.parse(value.replace(/-/g,'/'))||0;
+          }
+          route=route.filter(Boolean).sort((a,b)=>eventTime(b)-eventTime(a));
+          const newest=route[0]||{};
+          function sameParcel(row){
+            const number=string(row.tracking_number||row.trackingNumber||row.mail_no||row.mailNo).trim().toUpperCase();
+            const sn=string(row.order_sn||row.orderSn);
+            return (!number||number===mail.trim().toUpperCase())&&(!sn||sn===orderSn);
+          }
+          function currentCode(){
+            if(!matchesTarget(sh))return '';
+            const state=string(newest.info||newest.desc||newest.content||newest.description||newest.status_desc);
+            if(/已取件|已领取|本人签收|退回|退货|已取消|已妥投/.test(state))return '';
+            if(!/待取件|待领取|已入柜/.test(state)&&/运输中|派送中|已发往|已离开/.test(state))return '';
+            const hint=window.__phCabinet;
+            for(const raw of [sameParcel(newest)&&newest.pc,sameParcel(cabinet)&&cabinet.code,
+              hint?.order===orderSn&&hint.mail===mail.trim().toUpperCase()&&hint.code,sh.pick_code,sh.pickCode,sh.pickup_code,sh.pickupCode]){
+              const code=string(raw).replace(/^取件码[:：\s]*/,'').trim();
+              if(/^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}$/.test(code))return code.replace(/\s/g,'');
+              if(/^[A-Za-z0-9][A-Za-z0-9_-]{1,19}$/.test(code)&&/\d/.test(code)&&code.toUpperCase()!==mail.toUpperCase())return code;
+            }
+            return '';
+          }
           var rows=route.filter(Boolean).map(function(t){
             var stamp=string(t.timestamp);
             return {time:/^\d{10}(?:\d{3})?$/.test(stamp)?stamp:string(t.time||t.displayTime||t.display_time||stamp),
@@ -921,8 +951,7 @@ private struct PddOrdersWebView: UIViewRepresentable {
             login:login,blocked:blocked,extraMails:Array.from(extra),
             mailNo:matchesTarget(sh)?mail:"",
             company:string(sh.shippingName||sh.shipping_name||''),
-            pickupCode:string(cabinet.code||((window.__phCabinet?.order===orderSn&&
-              window.__phCabinet.mail===mail.trim().toUpperCase()&&matchesTarget(sh))?window.__phCabinet.code:'')),
+            pickupCode:currentCode(),
             station:string(cabinet.companyName||cabinet.address||''),
             latest:latest,
             shippingSignals:[sh.pickupStatusDesc,sh.pickup_status_desc,sh.bizType,sh.biz_type,sh.deliveryType,sh.delivery_type,

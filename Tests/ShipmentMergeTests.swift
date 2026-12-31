@@ -35,10 +35,14 @@ enum ParcelRunLog {
         calls.append((accountID ?? "") + ":" + (body?["order_sn"] as? String ?? "mail"))
         return body == nil ? [:] : response
     }
-    static func cainiaoTrack(_ mail: String, accountID: String) async ->
-        (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?)? {
-        calls.append(accountID)
-        return nil
+    static var primary: [String: Any] = [:]
+    static var alternate: [String: Any] = [:]
+    static func mtop(_ api: String, data: [String: Any], accountID: String?) async throws -> [String: Any] {
+        if api.contains("packages.pid") {
+            calls.append(accountID ?? "")
+            return primary
+        }
+        return api.contains("queryalltrace") ? alternate : [:]
     }
 }
 
@@ -126,6 +130,16 @@ enum ParcelRunLog {
         let inactive = try await Sync.pddPackages(accountID: "friend")
         precondition(inactive.isEmpty)
         store.snapshot = Snapshot()
+        let failed = await Sync.cainiaoTrack(mail)
+        precondition(failed == nil)
+        Sync.primary = ["data": ["result": ["mailNo": mail, "status": "", "detailList": []]]]
+        let emptyDetail = await Sync.cainiaoTrack(mail)
+        precondition(emptyDetail?.empty == true)
+        Sync.alternate = ["data": ["detailList": [["desc": "已发往上海", "time": now]]]]
+        let alternateDetail = await Sync.cainiaoTrack(mail)
+        precondition(alternateDetail?.nodes.count == 1 && alternateDetail?.empty == false)
+        Sync.primary = [:]
+        Sync.alternate = [:]
         var cn = NativeSyncParcel(source: "cainiao")
         cn.accountID = "shop"
         cn.mailNo = mail
@@ -138,6 +152,28 @@ enum ParcelRunLog {
         cn.company = "测试快递"
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.isTransit == true)
+        precondition(!SyncJSON.emptyCainiaoDetail([:]))
+        cn.emptyCainiaoDetail = SyncJSON.emptyCainiaoDetail(["status": "", "detailList": []])
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].lifecycle == .unknown)
+        precondition(store.snapshot.parcels[0].listGroup == .other)
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].lifecycle == .unknown)
+        cn.latest = "快件已发往上海"
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].isTransit)
+        cn.latest = ""
+        cn.emptyCainiaoDetail = true
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels[0].trackLatest == "快件已发往上海")
+        store.snapshot = Snapshot()
+        cn.latest = "运输中"
+        Sync.merge([cn])
+        precondition(store.snapshot.parcels.isEmpty)
+        cn.emptyCainiaoDetail = false
+        Sync.merge([cn])
         cn.tracks = [TrackNode(time: now, text: "您的运单已取消")]
         Sync.merge([cn])
         precondition(store.snapshot.parcels.first?.closed == "已取消")
@@ -262,6 +298,20 @@ enum ParcelRunLog {
             $0.uuid == attempted.uuid ? 1 : 0
         }
         precondition(prioritized.map(\.uuid) == [waiting.uuid, attempted.uuid, pendingParcel.uuid])
+        precondition(Sync.normalizedCode("A区3号柜 123456") == "A区3号柜123456")
+        precondition(Sync.normalizedCode("2号柜13800000000").isEmpty)
+        precondition(TrackMerge.pickupInRoute([TrackNode(time: now, text: "待取件，取件码：2号柜123456")]) == "2号柜123456")
+        Sync.response = ["shipping": ["tracking_number": mail, "status_desc": "已签收", "traces": [
+            ["timestamp": "1799999000", "info": "待取件", "pc": "1号柜111111"],
+            ["timestamp": "1800000000", "info": "待取件", "pc": "2号柜123456"]
+        ]]]
+        let locker = try await Sync.pddTrack(mail, accountID: "buyer", orderSN: "order2")
+        precondition(locker.code == "2号柜123456" && locker.status == .pending)
+        Sync.response = ["shipping": ["tracking_number": mail, "traces": [
+            ["timestamp": "1800000000", "info": "已取件", "pc": "2号柜123456"]
+        ]]]
+        let collected = try await Sync.pddTrack(mail, accountID: "buyer", orderSN: "order2")
+        precondition(collected.code.isEmpty)
         let recent = TrackNode(time: "1800000000", text: "【甲驿站】待取件")
         let prior = TrackNode(time: "1799999000", text: "【甲驿站】待取件，取件码：1-23-456")
         precondition(TrackMerge.pickupInRoute([recent, prior]) == "1-23-456")

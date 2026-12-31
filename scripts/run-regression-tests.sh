@@ -13,6 +13,14 @@ run_swift() {
   swiftc -parse-as-library "$@" -o "$work/$name"
   "$work/$name"
 }
+{
+  echo 'import Foundation'
+  echo '#if canImport(FoundationNetworking)'
+  echo 'import FoundationNetworking'
+  echo '#endif'
+  sed -n '/^enum DouyinMallSession {/,/^}/p' App/ShopOrderReader.swift
+} > "$work/mall.swift"
+run_swift douyin-mall "$work/mall.swift" Tests/DouyinMallSessionTests.swift
 run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
 # Compile the platform-independent portions with synthetic transport and store.
 {
@@ -26,6 +34,8 @@ run_swift parcel-model Shared/Models.swift Tests/ParcelModelTests.swift
   echo '}'
   echo 'extension NativeParcelSync {'
   sed -n '/static func codeKey/,/Native port of the exact/p; /static func lookupShipment/,/^    }/p' App/NativePlatformSync.swift
+  sed -n '/private static func cainiaoCancelled/,$p' App/CainiaoSyncService.swift
+  echo 'extension NativeParcelSync {'
   sed -n '/static func pddPackages/,$p' App/PddSyncService.swift
 } > "$work/sync.swift"
 run_swift shipment-merge Shared/Models.swift "$work/sync.swift" Tests/ShipmentMergeTests.swift

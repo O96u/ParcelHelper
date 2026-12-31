@@ -174,6 +174,9 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
         guard unlinking.insert(account.id).inserted else { return }
         defer { unlinking.remove(account.id) }
         invalidateSync(account.id)
+        if account.platform == "douyin" {
+            UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
+        }
         // Capture selection BEFORE removing a UUID profile: after removal,
         // activeID() already falls back to legacy and loses this information.
         let wasDefault = activeID(for: account.platform) == account.id
@@ -617,6 +620,28 @@ private struct PddOfficialPhoneManager: UIViewRepresentable {
     }
 }
 
+private struct DouyinMallPermission: View {
+    let accountID: String
+    @AppStorage private var allowed: Bool
+
+    init(accountID: String) {
+        self.accountID = accountID
+        _allowed = AppStorage(wrappedValue: false, DouyinMallSession.preference(accountID))
+    }
+
+    var body: some View {
+        Toggle("授权此账号查询抖音商城", isOn: Binding(
+            get: { allowed },
+            set: { value in
+                allowed = value
+                ParcelAccounts.invalidateSync(accountID)
+            }
+        ))
+        Text("开启后，原生请求将使用此抖音账号的登录凭据访问 ec.ecombdapi.com 和 ec.snssdk.com 的订单及物流接口。可随时关闭。开启后请点同步。")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 struct MultiAccountPage: View {
     @Environment(\.scenePhase) private var scenePhase
     let platformID: String
@@ -907,11 +932,17 @@ struct MultiAccountPage: View {
                     Text("默认").font(.caption).foregroundStyle(.blue)
                 }
             }
+            if kind == "douyin" && validAccounts.contains(account.id) {
+                DouyinMallPermission(accountID: account.id)
+            }
             Divider()
             HStack(spacing: 10) {
                 Button {
                     if kind == "taobao" || ShopOrderReader.supports(kind) {
                         ParcelAccounts.invalidateSync(account.id)
+                    }
+                    if kind == "douyin" {
+                        UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
                     }
                     loginAccount = account
                 } label: {

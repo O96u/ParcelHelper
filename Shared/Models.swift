@@ -75,6 +75,11 @@ enum ShipmentImport {
         return now.timeIntervalSince(last) > 30 * 86400
     }
 
+    static func genericTransit(_ text: String) -> Bool {
+        ["运输中", "TRANSIT", "IN_TRANSIT", "TRANSPORT"].contains(
+            text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
     static func movingEvidence(_ text: String) -> Bool {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !["未发货", "未揽收", "等待揽收", "待揽收", "暂无物流", "取消", "作废"].contains(where: value.contains) else { return false }
@@ -172,6 +177,12 @@ enum TrackMerge {
             }
         }.map(\.element)
     }
+    static func lockerCode(_ value: String) -> String? {
+        let pattern = #"^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}$"#
+        guard value.count <= 24, value.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return value.filter { !$0.isWhitespace }
+    }
+
     // Search only the latest uninterrupted pickup leg. An older station may reuse a code.
     static func pickupInRoute(_ nodes: [TrackNode]) -> String? {
         var station: String?
@@ -188,6 +199,8 @@ enum TrackMerge {
             }
             guard let marker = text.range(of: #"(?:取件码|提货码|取货码|自提码|取件密码|开箱码)(?:为|是)?[：:\s【\[（(]*"#, options: .regularExpression) else { continue }
             let rest = String(text[marker.upperBound...])
+            if let range = rest.range(of: #"^(?:[A-Za-z0-9]{1,4}区[ \t]*)?[0-9]{1,4}号柜[ \t]*[0-9]{4,8}(?![A-Za-z0-9_-])"#, options: .regularExpression),
+               let code = lockerCode(String(rest[range])) { return code }
             guard let match = rest.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{2,15}(?![A-Za-z0-9_-])"#, options: .regularExpression) else { continue }
             let code = String(rest[match])
             guard code.contains(where: { $0.isNumber }), !code.hasSuffix("-"),
@@ -507,7 +520,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         return status ?? summary ?? (signedText(text) ? .signed : nil)
     }
 
-    enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed }
+    enum Lifecycle { case picked, signed, pending, transit, returned, exception, closed, unknown }
     var lifecycle: Lifecycle {
         if pickedByUser || status == 2 { return .picked }
         if let closed, !closed.isEmpty { return .closed }
@@ -524,6 +537,10 @@ struct Parcel: Codable, Identifiable, Hashable {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
         }) { return .pending }
+        // Older snapshots could contain a waybill with no evidence of movement.
+        // Keep it available for a later refresh without inflating transit totals.
+        if (source ?? srcApp?.id) == "cainiao", trackNodes.isEmpty,
+           !ShipmentImport.movingEvidence(trackLatest ?? "") { return .unknown }
         return .transit
     }
     enum ListGroup: Int { case transit = 1, pending, completed, other }
@@ -532,7 +549,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         case .transit: return .transit
         case .pending: return .pending
         case .picked, .signed: return .completed
-        case .closed, .returned, .exception: return .other
+        case .closed, .returned, .exception, .unknown: return .other
         }
     }
     var isSigned: Bool { lifecycle == .signed }
@@ -540,6 +557,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var displayStatus: String {
         switch lifecycle {
         case .picked: return "已取件"
+        case .unknown: return "暂无物流"
         case .closed: return closed ?? "已关闭"
         case .returned: return "退回中"
         case .exception: return "物流异常"
@@ -552,7 +570,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var isTransit: Bool { lifecycle == .transit }
     var isOtherStatus: Bool {
         switch lifecycle {
-        case .closed, .returned, .exception: return true
+        case .closed, .returned, .exception, .unknown: return true
         default: return false
         }
     }
@@ -674,7 +692,7 @@ enum ParcelStatistics {
                 }
             }
             switch state {
-            case .closed, .returned, .exception: continue
+            case .closed, .returned, .exception, .unknown: continue
             default: break
             }
             let timing = parcel.routeTiming(using: &kinds)

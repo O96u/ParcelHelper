@@ -159,6 +159,8 @@ import WebKit
                 }
                 p.station = station
                 p.code = normalizedCode(field(["pick_code", "pickCode", "pickup_code", "pickupCode"]))
+                if p.code.isEmpty { p.code = pddPickup(shipping) }
+                if p.code.isEmpty { p.code = pddPickup(item) }
                 p.arrived = !p.code.isEmpty
                 if pddReverse(item) || pddReverse(shipping) { p.orderStatus = "退货物流" }
                 let status = pddStatus(item)
@@ -284,6 +286,34 @@ import WebKit
         return (nil, "")
     }
 
+    private static func pddPickup(_ shipping: [String: Any]) -> String {
+        guard !pddReverse(shipping) else { return "" }
+        let rows = ["traces", "trace_list", "traceList"].lazy.map { SyncJSON.list(shipping[$0]) }
+            .first(where: { !$0.isEmpty }) ?? []
+        func timestamp(_ row: [String: Any]) -> Date {
+            TrackMerge.date(SyncJSON.first(row, ["timestamp", "time", "display_time", "displayTime"])) ?? .distantPast
+        }
+        let newest = rows.max { timestamp($0) < timestamp($1) } ?? [:]
+        let text = SyncJSON.first(newest, ["info", "desc", "content", "description"])
+        let state = Parcel.trackingStatus(text, reported: pddStatus(newest).value)
+        if let state, state != .pending { return "" }
+        if let summary = pddStatus(shipping).value, summary != .pending,
+           !(summary == .signed && state == .pending) { return "" }
+        if state == nil && ShipmentImport.movingEvidence(text) { return "" }
+        let cabinet = SyncJSON.dict(shipping["cabinetData"] ?? shipping["cabinet_data"])
+        let mail = Parcel.waybill(SyncJSON.first(shipping, ["tracking_number", "trackingNumber", "mail_no", "mailNo"]))
+        for (row, keys) in [(newest, ["pc"]), (cabinet, ["code"]),
+                            (shipping, ["pick_code", "pickCode", "pickup_code", "pickupCode"])] {
+            let number = Parcel.waybill(SyncJSON.first(row, ["tracking_number", "trackingNumber", "mail_no", "mailNo"]))
+            if !number.isEmpty && number != mail { continue }
+            for key in keys {
+                let value = normalizedCode(SyncJSON.str(row[key]))
+                if value.contains(where: { $0.isNumber }) && Parcel.waybill(value) != mail { return value }
+            }
+        }
+        return ""
+    }
+
     private static func pddNodes(_ shipping: [String: Any]) -> [TrackNode] {
         let rows = ["traces", "trace_list", "traceList"].lazy.map { SyncJSON.list(shipping[$0]) }.first(where: { !$0.isEmpty }) ?? []
         return rows.compactMap { o in
@@ -309,7 +339,13 @@ import WebKit
         func shippingData(_ json: [String: Any]) -> [String: Any] {
             for layer in [json, SyncJSON.dict(json["result"]), SyncJSON.dict(json["data"])] {
                 let shipping = SyncJSON.dict(layer["shipping"] ?? layer["shipping_info"] ?? layer["shippingInfo"])
-                if !shipping.isEmpty { return shipping }
+                if !shipping.isEmpty {
+                    var parcel = shipping
+                    if parcel["cabinetData"] == nil && parcel["cabinet_data"] == nil {
+                        parcel["cabinetData"] = layer["cabinetData"] ?? layer["cabinet_data"]
+                    }
+                    return parcel
+                }
                 if layer["traces"] != nil || layer["traceList"] != nil || layer["trace_list"] != nil { return layer }
             }
             return [:]
@@ -329,7 +365,7 @@ import WebKit
             let shipping = shippingData(response)
             let reportedMail = SyncJSON.first(shipping, ["tracking_number", "mail_no", "trackingNumber", "mailNo"])
             let status = pddStatus(shipping).value
-            let hasCode = !normalizedCode(SyncJSON.first(shipping, ["pick_code", "pickCode", "pickup_code", "pickupCode"])).isEmpty
+            let hasCode = !pddPickup(shipping).isEmpty
             if mail.isEmpty {
                 // An order-only response must explicitly identify both the requested
                 // order and its shipment. Never query the fallback with an empty ID.
@@ -371,9 +407,13 @@ import WebKit
         guard mail.isEmpty || reportedMail.isEmpty || Parcel.waybill(reportedMail) == Parcel.waybill(mail) else {
             throw NativeSyncError.badResponse("拼多多返回的运单号不匹配")
         }
-        let status = pddStatus(shipping)
+        var status = pddStatus(shipping)
         let nodes = pddNodes(shipping)
-        let code = normalizedCode(SyncJSON.first(shipping, ["pick_code", "pickCode", "pickup_code", "pickupCode"]))
+        if let latest = TrackMerge.latest(nodes), (status.value == nil || status.value == .signed),
+           Parcel.trackingStatus(latest.text, reported: latest.status) == .pending {
+            status = (.pending, latest.text)
+        }
+        let code = pddPickup(shipping)
         let forecast = SyncJSON.dict(shipping["time_forecast"])
         let latest = status.label.isEmpty ? (TrackMerge.latest(nodes)?.text ?? "") : status.label
         return (SyncJSON.str(shipping["shipping_name"]), nodes,

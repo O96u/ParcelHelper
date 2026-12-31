@@ -15,6 +15,30 @@ struct ShopSyncStatus: View {
     }
 }
 
+enum DouyinMallSession {
+    static func preference(_ account: String) -> String { "native.douyin.mallConsent." + account }
+    static func enabled(_ account: String) -> Bool {
+        !account.isEmpty && UserDefaults.standard.bool(forKey: preference(account))
+    }
+
+    // No free-form URLs, tracking links, redirects or custom headers from the page.
+    static func listing(_ address: String) -> Bool? {
+        if address == "https://ec.ecombdapi.com/order/yata/orderListQuery" { return true }
+        let legacy = #"^https://ec\.snssdk\.com/(?:order/page\?tab=(?:delivery|all)&page=0|logistics/ajaxindex\?id=[0-9]{16,20})&b_type_new=0&device_id=0&is_outside=1\z"#
+        return address.range(of: legacy, options: .regularExpression) == nil ? nil : false
+    }
+
+    static func authorizedCookies(_ cookies: [HTTPCookie], destination: String, consent: Bool) -> [HTTPCookie] {
+        guard consent, listing(destination) != nil else { return [] }
+        let allowed = ["sessionid", "sessionid_ss", "sid_tt", "sid_guard"]
+        let selected = cookies.filter {
+            allowed.contains($0.name) && ["douyin.com", ".douyin.com", "www.douyin.com"].contains($0.domain.lowercased()) &&
+            $0.path == "/" && !$0.value.isEmpty && ($0.expiresDate ?? .distantFuture) > Date()
+        }
+        return selected.contains { $0.name == "sessionid" } ? selected : []
+    }
+}
+
 private final class ShopNoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
@@ -93,12 +117,23 @@ struct ShopOrderReader: UIViewRepresentable {
                   url.user == nil, url.password == nil, url.fragment == nil else {
                 replyHandler(nil, "not available"); return
             }
-            let listing = address == "https://ec.ecombdapi.com/order/yata/orderListQuery"
-            let legacy = address.range(of: #"^https://ec\.snssdk\.com/(?:order/page\?tab=(?:delivery|all)&page=0|logistics/ajaxindex\?id=\d{16,20})&b_type_new=0&device_id=0&is_outside=1$"#, options: .regularExpression) != nil
-            guard listing || legacy else { replyHandler(nil, "invalid endpoint"); return }
+            guard let listing = DouyinMallSession.listing(address) else {
+                replyHandler(nil, "invalid endpoint"); return
+            }
             readCount += 1
             Task { @MainActor in
-                let cookies = await WebCookieRequest.mtopCookies(for: url, accountID: reader.accountID)
+                let account = reader.accountID
+                let consent = DouyinMallSession.enabled(account)
+                let cookies: [HTTPCookie]
+                if consent {
+                    let page = URL(string: "https://www.douyin.com/")!
+                    let saved = await WebCookieRequest.mtopCookies(for: page, accountID: account)
+                    guard current, DouyinMallSession.enabled(account) else { replyHandler(nil, "cancelled"); return }
+                    cookies = DouyinMallSession.authorizedCookies(saved, destination: address, consent: consent)
+                    guard !cookies.isEmpty else { replyHandler(["status": 401, "raw": ""], nil); return }
+                } else {
+                    cookies = await WebCookieRequest.mtopCookies(for: url, accountID: account)
+                }
                 guard current else { replyHandler(nil, "cancelled"); return }
                 if input["retryLogin"] == "yes" && cookies.isEmpty {
                     ParcelRunLog.record("抖音", "商城未认可网页登录，目标域无可用会话", level: "警告")
@@ -118,8 +153,15 @@ struct ShopOrderReader: UIViewRepresentable {
                     request.httpBody = Data(body.utf8)
                 }
                 do {
-                    let (data, response) = try await URLSession.shared.data(for: request, delegate: ShopNoRedirect())
-                    guard current, let http = response as? HTTPURLResponse, data.count <= 8_000_000,
+                    let configuration = URLSessionConfiguration.ephemeral
+                    configuration.httpCookieStorage = nil
+                    configuration.urlCredentialStorage = nil
+                    configuration.urlCache = nil
+                    let session = URLSession(configuration: configuration)
+                    defer { session.invalidateAndCancel() }
+                    let (data, response) = try await session.data(for: request, delegate: ShopNoRedirect())
+                    guard current, consent == DouyinMallSession.enabled(account),
+                          let http = response as? HTTPURLResponse, http.url == url, data.count <= 8_000_000,
                           let raw = String(data: data, encoding: .utf8) else { replyHandler(nil, "invalid response"); return }
                     replyHandler(["status": http.statusCode, "raw": raw], nil)
                 } catch { replyHandler(nil, "network error") }
@@ -152,7 +194,8 @@ struct ShopOrderReader: UIViewRepresentable {
             }
             reading = true
             let key = "native.shop.cursor." + platform + "." + reader.accountID
-            let args: [String: Any] = ["platform": platform, "start": max(0, UserDefaults.standard.integer(forKey: key))]
+            let args: [String: Any] = ["nativeFirst": platform == "douyin" && DouyinMallSession.enabled(reader.accountID),
+                                       "platform": platform, "start": max(0, UserDefaults.standard.integer(forKey: key))]
             view.callAsyncJavaScript(ShopOrderReader.script, arguments: args, in: nil, in: .defaultClient) { [weak self] result in
                 guard let self, !self.finished else { return }
                 guard case .success(let value) = result, let text = value as? String,
@@ -194,13 +237,13 @@ struct ShopOrderReader: UIViewRepresentable {
     const mi = platform === 'mistore';
     const rows = [], orders = new Map(), seen = new Set();
     let cursor = start, error = null;
-    let webCount=0,nativeCount=0,stage='页面校验',reason='正常';
+    let webCount=0,nativeCount=0,http='-',business='-',stage='页面校验',reason='正常';
     const output = () => JSON.stringify({rows, cursor, error,diagnostic:platform==='douyin'?
-      stage+'，网页请求 '+webCount+' 次，原生请求 '+nativeCount+' 次，识别订单 '+orders.size+' 笔，有效运单 '+rows.length+' 件，'+reason:undefined});
+      stage+'，HTTP '+http+'，业务码 '+business+'，网页请求 '+webCount+' 次，原生请求 '+nativeCount+' 次，识别订单 '+orders.size+' 笔，有效运单 '+rows.length+' 件，'+reason:undefined});
     const text = v => typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
     const list = x => Array.isArray(x) ? x : [];
     const valid = (s,id) => /^[A-Za-z0-9-]{8,40}$/.test(s) && /[0-9]/.test(s) && s !== id && !/^1[3-9][0-9]{9}$/.test(s);
-    const stop = platform==='douyin'?'抖音商城会话未获确认，请在账号页重新登录或完成安全验证':'请在账号页重新登录或完成商城安全验证';
+    const stop = platform==='douyin'?(typeof nativeFirst!=='undefined'&&nativeFirst?'抖音商城会话未获确认，请重新登录或完成安全验证':'请在抖音账号页开启「授权此账号查询抖音商城」，或重新登录并完成安全验证'):'请在账号页重新登录或完成商城安全验证';
     const unavailable = hw ? '华为商城未返回可读取的订单，请稍后重试' : mi ? '小米商城未返回可读取的订单，请稍后重试' : '抖音商城未返回可读取的订单，可手动导入物流';
     if (location.origin !== (hw ? 'https://m.vmall.com' : mi ? 'https://m.mi.com' : 'https://www.douyin.com') || window.top !== window)
       {reason="页面来源或登录验证未通过";error=stop;return output()}
@@ -212,11 +255,12 @@ struct ShopOrderReader: UIViewRepresentable {
       try {
         const transport=platform==='douyin'&&window.webkit?.messageHandlers?.shopRead;
         if(platform==='douyin')stage=url.includes('orderListQuery')?'商城列表':url.includes('ajaxindex')?'物流详情':'备用列表';
+        const direct=transport&&typeof nativeFirst!=='undefined'&&nativeFirst===true;
         let retryLogin=false;
         for(let attempt=0;attempt<2;attempt++){
           try{
             let response;
-            if(attempt===0){
+            if(!direct&&attempt===0){
               webCount++;
               response=await fetch(url,{...options, credentials:'include', redirect:'error', signal:controller.signal});
             }else{
@@ -224,6 +268,8 @@ struct ShopOrderReader: UIViewRepresentable {
               const r=await transport.postMessage({url,body:options.body||'',retryLogin:retryLogin?'yes':'no'});
               response={ok:r.status===200,status:r.status,text:async()=>r.raw};
             }
+            http=Number.isInteger(response.status)?String(response.status):'-';
+            business='-';
             if(response.status===403||response.status===429){reason='访问受限';throw stop}
             if(response.status===401){retryLogin=true;reason='未获登录授权';throw unavailable}
             if(!response.ok){reason='HTTP 请求失败';throw unavailable}
@@ -231,6 +277,7 @@ struct ShopOrderReader: UIViewRepresentable {
             if(/^\s*</.test(raw)&&/安全验证|验证码|人机验证|滑块验证/.test(raw)){reason='需要验证';throw stop}
             const data=JSON.parse(raw.replace(/("(?:order_id|shop_order_id|trackingno|express_sn|orderCode|logisticsRefId|logisticsNumbers)"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"'));
             const code=String(data.status_code??data.code??data.st??'0');
+            business=/^[0-9]{1,10}$/.test(code)?code:'-';
             const msg=data.msg||data.status_msg||data.message||'';
             if(code==='403'||code==='429'||/安全验证|验证码|人机验证|访问频繁|滑块验证/.test(msg)){reason='需要验证';throw stop}
             if(/^(250000002|10001010A|401)$/.test(code)||/未登录|请.*登录/.test(msg)){
@@ -238,12 +285,12 @@ struct ShopOrderReader: UIViewRepresentable {
             }
             if(!hw&&code!=='0'){reason='接口业务异常';throw unavailable}
             if(platform==='douyin'&&!Object.keys(data).some(key=>!['code','st','status_code','status_msg','msg','message'].includes(key)&&data[key]!=null)){reason='响应缺少订单数据';throw unavailable}
-            reason=attempt?'原生查询成功':'网页查询成功';
+            reason=direct||attempt?'原生查询成功':'网页查询成功';
             return data;
           }catch(e){
             if(e===stop)throw stop;
             if(e!==unavailable)reason=e instanceof SyntaxError?'响应格式异常':'网络请求失败';
-            if(attempt||!transport||controller.signal.aborted)throw retryLogin?stop:unavailable;
+            if(direct||attempt||!transport||controller.signal.aborted)throw retryLogin?stop:unavailable;
           }
         }
       } finally {clearTimeout(timer)}
@@ -410,7 +457,7 @@ struct ShopOrderReader: UIViewRepresentable {
       return !end&&params?{params,session}:null;
     }
     async function douyinOrders(){
-      let partial=false;
+      let partial=false,emptyList=false;
       for(const tab of [3,2,0]){
         let next=null;
         const cursors=new Set();
@@ -421,6 +468,7 @@ struct ShopOrderReader: UIViewRepresentable {
           try{
             const data=await request('https://ec.ecombdapi.com/order/yata/orderListQuery',
               {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+            if(Array.isArray(data.data)&&data.data.length===0)emptyList=true;
             const count=orders.size;
             dyOrders(data);
             next=nextPage(data);
@@ -438,6 +486,7 @@ struct ShopOrderReader: UIViewRepresentable {
           catch(e){if(e===stop)throw stop;partial=true}
         }
       }
+      if(!orders.size&&emptyList&&!partial&&business==='0'){reason='商城未返回订单';return}
       if(!orders.size)throw unavailable;
       if(partial)error='抖音部分订单页未能读取，已保留取得的订单';
     }

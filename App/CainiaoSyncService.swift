@@ -150,6 +150,7 @@ import CryptoKit
                 var parcel = NativeSyncParcel(source: "cainiao")
                 parcel.accountID = accountID
                 parcel.mailNo = mail
+                parcel.emptyCainiaoDetail = SyncJSON.emptyCainiaoDetail(pkg)
                 let carrier = SyncJSON.dict(pkg["cpInfo"])
                 let logistics = SyncJSON.dict(pkg["logisticsCompany"])
                 parcel.company = SyncJSON.first(pkg, ["cpName", "cp_name", "companyName",
@@ -246,6 +247,7 @@ import CryptoKit
                         out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
                     }
                     out[index].tracks = detail.nodes
+                    out[index].emptyCainiaoDetail = detail.empty || (out[index].emptyCainiaoDetail && detail.status.isEmpty && detail.nodes.isEmpty)
                     if useDetail, !detail.status.isEmpty {
                         out[index].latest = detail.status
                     } else if out[index].latest.isEmpty {
@@ -258,7 +260,7 @@ import CryptoKit
         // Cancelled shipments can disappear from the list. Absence alone proves nothing.
         let missing = ParcelStore.shared.snapshot.parcels.filter { parcel in
             guard let mail = parcel.mailNo, SyncJSON.isMail(mail), !seen.contains(mail.uppercased()),
-                  parcel.isPending || parcel.isTransit else { return false }
+                  parcel.isPending || parcel.isTransit || parcel.lifecycle == .unknown else { return false }
             let accounts = parcel.linkedAccounts ?? []
             return accounts.contains(accountID) || (accounts.isEmpty && parcel.source == "cainiao" &&
                 accountID == ParcelAccounts.legacyID("cainiao"))
@@ -270,10 +272,11 @@ import CryptoKit
             for parcel in batch {
                 try Task.checkCancellation()
                 guard let mail = parcel.mailNo, let detail = await cainiaoTrack(mail, accountID: accountID),
-                      detail.status == "已取消" || detail.summaryStatus != nil || !detail.nodes.isEmpty else { continue }
+                      detail.status == "已取消" || detail.summaryStatus != nil || !detail.nodes.isEmpty || detail.empty else { continue }
                 var row = NativeSyncParcel(source: "cainiao")
                 row.accountID = accountID
                 row.mailNo = mail
+                row.emptyCainiaoDetail = detail.empty
                 row.latest = detail.status
                 row.summaryStatus = detail.summaryStatus
                 row.tracks = detail.nodes
@@ -321,8 +324,8 @@ import CryptoKit
     // invalidate the rest of the order-list import.
     static func cainiaoTrack(
         _ mail: String, accountID: String? = nil
-    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?)? {
-        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?) {
+    ) async -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool)? {
+        func parse(_ result: [String: Any]) -> (company: String, nodes: [TrackNode], status: String, summaryStatus: TrackingStatus?, empty: Bool) {
             let data = SyncJSON.dict(result["data"])
             let payload = SyncJSON.dict(data["data"]).isEmpty ? data : SyncJSON.dict(data["data"])
             var containers: [[String: Any]] = []
@@ -332,13 +335,13 @@ import CryptoKit
                     let number = SyncJSON.first(entry, ["mailNo", "mail_no", "waybillNo"])
                     return Parcel.waybill(number) == Parcel.waybill(mail) || (number.isEmpty && entries.count == 1)
                 }
-                guard let matching else { return ("", [], "", nil) }
+                guard let matching else { return ("", [], "", nil, false) }
                 containers.append(matching)
             }
             let resultObject = SyncJSON.dict(payload["result"])
             if !resultObject.isEmpty {
                 let number = SyncJSON.first(resultObject, ["mailNo", "mail_no", "waybillNo"])
-                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil) }
+                guard number.isEmpty || Parcel.waybill(number) == Parcel.waybill(mail) else { return ("", [], "", nil, false) }
                 containers.append(resultObject)
             }
             containers.append(payload)
@@ -377,7 +380,7 @@ import CryptoKit
                 if !nodes.isEmpty { break }
             }
             if containers.contains(where: cainiaoCancelled) {
-                return (company, nodes, "已取消", nil)
+                return (company, nodes, "已取消", nil, false)
             }
             // SIGN from the official Cainiao package-detail response means
             // signed/delivered, not necessarily collected by the recipient.
@@ -400,7 +403,10 @@ import CryptoKit
                 default: status = ""
                 }
             }
-            return (company, nodes, status, summaryStatus)
+            let empty = nodes.isEmpty && summaryStatus == nil &&
+                (raw.isEmpty || ShipmentImport.genericTransit(raw)) &&
+                containers.contains(where: SyncJSON.emptyCainiaoDetail)
+            return (company, nodes, status, summaryStatus, empty)
         }
 
         // A package status still has value without a timeline. Try to fill in
@@ -430,13 +436,14 @@ import CryptoKit
             ], accountID: accountID)
         if let alternate {
             let second = parse(alternate)
+            if second.empty && first?.status.isEmpty != false { return second }
             if !second.nodes.isEmpty || !second.status.isEmpty {
                 return (second.company.isEmpty ? first?.company ?? "" : second.company,
                         second.nodes, second.status.isEmpty ? first?.status ?? "" : second.status,
-                        second.summaryStatus ?? first?.summaryStatus)
+                        second.summaryStatus ?? first?.summaryStatus, false)
             }
         }
-        if let first, !first.status.isEmpty || !first.company.isEmpty { return first }
+        if let first, first.empty || !first.status.isEmpty || !first.company.isEmpty { return first }
         return nil
     }
 
