@@ -1061,7 +1061,7 @@ struct PlatformWebLogin: UIViewRepresentable {
                 guard let self, self.attached, !Task.isCancelled, !self.completed else { return }
                 let ok: Bool
                 if let accountID = self.accountID {
-                    ok = await ParcelAccounts.hasSession(self.platformID, accountID: accountID)
+                    ok = await ParcelAccounts.verifyLogin(self.platformID, accountID: accountID)
                 } else if self.platformID == "taobao" || self.platformID == "cainiao" {
                     ok = await PlatformSession.hasRawTaobaoSession()
                 } else if let p = PlatformCatalog.rows.first(where: { $0.id == self.platformID }) {

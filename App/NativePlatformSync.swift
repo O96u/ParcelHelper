@@ -696,17 +696,27 @@ enum CarrierFeed {
         var updated = 0
         var historicalSkipped = 0
         let cutoff = Date().timeIntervalSince1970 * 1000 - 14 * 24 * 3600 * 1000
+        // A cancellation supersedes earlier checkpoints even without a waybill.
+        func cancelledJD(_ row: NativeSyncParcel) -> Bool {
+            row.source == "jd" && !row.orderID.isEmpty &&
+                [row.orderStatus, row.latest, TrackMerge.latest(row.tracks)?.text ?? ""]
+                    .contains(where: ShipmentImport.cancelledWaybill)
+        }
+        let cancelledOrders = Set(rows.filter(cancelledJD).map { $0.accountID + ":" + $0.orderID })
         for row in rows {
             if !row.accountID.isEmpty && row.source != "mi",
                !ParcelAccounts.canSync(row.source, accountID: row.accountID) { continue }
             let mail = Parcel.waybill(row.mailNo)
             let code = normalizedCode(row.code)
+            let jdCancellation = cancelledJD(row)
+            if row.source == "jd", !jdCancellation,
+               cancelledOrders.contains(row.accountID + ":" + row.orderID) { continue }
             let verifiedOrderProgress = row.source == "jd" &&
                 row.verifiedJDOrderLogistics &&
                 row.orderID.range(of: #"^\d{8,}$"#, options: .regularExpression) != nil &&
                 !row.latest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard SyncJSON.isMail(mail) || (row.arrived && !code.isEmpty) ||
-                verifiedOrderProgress else { continue }
+                verifiedOrderProgress || jdCancellation else { continue }
             let scopedAccount = row.accountID
             let orderPrefix = scopedAccount.isEmpty ||
                 scopedAccount == ParcelAccounts.legacyID(row.source) ?
@@ -769,6 +779,14 @@ enum CarrierFeed {
             } : nil
             let previous = byMail ?? byOrder ?? priorStation ?? byCode
             if let closure {
+                if jdCancellation {
+                    guard let old = previous, old.allOrderIDs.contains(orderKey),
+                          old.retainedLocally != true, old.allOrderIDs.count == 1,
+                          old.trackingAccountIDs.count <= 1 else { continue }
+                    if normalizedMail.isEmpty && working.filter({ $0.allOrderIDs.contains(orderKey) }).count != 1 {
+                        continue // A single order may have several independent shipments.
+                    }
+                }
                 // A completed purchase is not proof of station pickup or delivery of a split shipment.
                 if closure == "订单已完成" {
                     guard let old = byMail, old.isTransit, old.allOrderIDs.contains(orderKey),

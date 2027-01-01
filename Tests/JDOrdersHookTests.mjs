@@ -7,7 +7,9 @@ function script(name) {
   const re = new RegExp("(?:static|private static) let " + name + " = #\"\"\"\\n([\\s\\S]*?)\\n\\s*\"\"\"#");
   const match = swift.match(re);
   assert.ok(match, name + " exists");
-  return match[1];
+  const pattern = swift.match(/let jdTerminalPattern = #"(.*)"#/);
+  assert.ok(pattern);
+  return match[1].replaceAll("\\#(NativeWebOrderReader.jdTerminalPattern)", () => pattern[1]);
 }
 const hook = script("jdDocumentHook");
 const orders = script("jdOrdersJS");
@@ -208,3 +210,52 @@ assert.equal(nextRoute.station,'测试站');
 assert.equal(nextRoute.tracks[0].text,'已到站，请取件');
 
 console.log("PASS: JD order pagination, tracking, pickup and origin isolation");
+
+// #35. A terminal update must beat a verified row, regardless of page order.
+function page(rows) {
+  const request = new FakeXHR();
+  request.responseURL = xhr.responseURL;
+  request.responseText = JSON.stringify({body:{orderList:rows}});
+  request.send();
+  return JSON.parse(vm.runInNewContext(orders, context)).orders;
+}
+const stale = {...normal, orderId:"123456789901"};
+const conflict = {...stale, progressInfo:{...normal.progressInfo,content:"您的订单已取消"}};
+page([stale]);
+page([conflict, stale]);
+const terminal = page([stale]).find(row => row.id === stale.orderId);
+assert.equal(terminal.cancelled,true);
+assert.equal(terminal.verified,false);
+assert.ok(!terminal.code && !terminal.link);
+for (const [index, patch] of [
+  {orderStatusInfo:{orderStatusName:"已取消"}},
+  {orderStatus:"ORDER_CANCELED"},
+  {promptInfo:{content:"您的订单已被取消，款项已退回"}},
+  {progressInfo:{...normal.progressInfo,tip:"取消成功"}}
+].entries()) {
+  const orderId = String(123456789920 + index);
+  assert.equal(page([{...normal,orderId,...patch}]).find(x=>x.id===orderId).cancelled,true);
+}
+for (const [index, tip] of ["可取消订单","退款申请已取消","退货已取消","取消订单失败"].entries()) {
+  const orderId = String(123456789930 + index);
+  const row = page([{...normal,orderId,progressInfo:{...normal.progressInfo,tip}}]).find(x=>x.id===orderId);
+  assert.equal(row.verified,true);
+  assert.ok(!row.cancelled);
+}
+const card = {querySelector:selector=>selector.includes("order_state")?{innerText:"已取消"}:null};
+const element = {closest:()=>card,getAttribute:()=>normal.orderId};
+const dom = JSON.parse(vm.runInNewContext(orders,{window:win,location,document:{
+  body:{innerText:"已取消"},querySelectorAll:q=>q.startsWith("[data-orderid]")?[element]:[]
+}}));
+assert.equal(dom.orders.find(x=>x.id===normal.orderId).cancelled,true);
+function detail(innerText, window={}) {
+  return JSON.parse(vm.runInNewContext(tracking,{window,location,document:{body:{innerText}}}));
+}
+assert.equal(detail("订单已取消\n运单号：JD123456789").cancelled,true);
+assert.ok(!detail("正在运输\n2026-12-01 09:00 订单已取消").cancelled);
+const cancelledRoute = new FakeXHR();
+cancelledRoute.responseURL = logisticsXHR.responseURL;
+cancelledRoute.responseText = JSON.stringify({body:{wlStateDesc:"订单已取消"}});
+cancelledRoute.send();
+assert.equal(detail("",win).cancelled,true);
+console.log("PASS: JD cancellation precedence, DOM, prompts, details and negative controls");

@@ -482,6 +482,39 @@ enum PddSingleOrderReader {
         cn.tracks = []
         Sync.merge([cn])
         precondition(store.snapshot.parcels.isEmpty)
+        // #35. Order-only corrections must survive checkpoint replay, without
+        // inventing a waybill or closing shared/split parcels.
+        var jdActive = NativeSyncParcel(source: "jd")
+        jdActive.accountID = "shop"
+        jdActive.orderID = "123456789012"
+        jdActive.orderStatus = "待收货"
+        jdActive.latest = "快件正在运输中"
+        jdActive.verifiedJDOrderLogistics = true
+        var jdCancelled = jdActive
+        jdCancelled.verifiedJDOrderLogistics = false
+        jdCancelled.latest = "已取消"
+        jdCancelled.orderStatus = "已取消"
+        Sync.merge([jdActive, jdCancelled])
+        Sync.merge([jdCancelled, jdActive])
+        precondition(store.snapshot.parcels.isEmpty)
+        Sync.merge([jdActive])
+        precondition(store.snapshot.parcels.count == 1)
+        let jdOriginal = store.snapshot
+        Sync.merge([jdCancelled])
+        Sync.merge([jdActive])
+        precondition(store.snapshot.parcels.count == 1 && store.snapshot.parcels.first?.closed == "已取消")
+        store.snapshot = jdOriginal
+        store.snapshot.parcels[0].linkedOrderIDs = ["taobao:shop:123456789012"]
+        Sync.merge([jdCancelled])
+        precondition(store.snapshot.parcels[0].closed == nil)
+        store.snapshot = jdOriginal
+        var jdSplit = store.snapshot.parcels[0]
+        jdSplit.uuid = UUID().uuidString
+        jdSplit.mailNo = "JD123456789012"
+        store.snapshot.parcels.append(jdSplit)
+        Sync.merge([jdCancelled])
+        precondition(store.snapshot.parcels.allSatisfy { $0.closed == nil })
+        store.snapshot = Snapshot()
         var cancelledOrder = cn
         cancelledOrder.source = "pdd"
         cancelledOrder.accountID = "buyer"

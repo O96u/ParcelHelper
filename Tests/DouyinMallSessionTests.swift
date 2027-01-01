@@ -19,6 +19,19 @@ struct DouyinMallSessionTests {
         }
         let sample = [cookie("sessionid"), cookie("analytics"), cookie("sid_tt", ".example.org"),
                       cookie("sid_guard", expires: .distantPast)]
+        // #36. A restored credential cannot finish an explicit login.
+        precondition(DouyinMallSession.loginDomain(".douyin.com"))
+        precondition(DouyinMallSession.loginDomain("www.douyin.com"))
+        precondition(!DouyinMallSession.loginDomain("notdouyin.com"))
+        precondition(!DouyinMallSession.loginDomain("douyin.com.example.org"))
+        precondition(!DouyinMallSession.loginVerified([], excluding: []))
+        precondition(!DouyinMallSession.loginVerified(sample, excluding: ["synthetic"]))
+        precondition(!DouyinMallSession.loginVerified([cookie("sessionid", ".jd.com")], excluding: []))
+        precondition(!DouyinMallSession.loginVerified([cookie("sessionid", expires: .distantPast)], excluding: []))
+        precondition(DouyinMallSession.loginVerified(sample, excluding: ["another-account"]))
+        let freshID = HTTPCookie(properties: [.name:"sessionid", .value:"fresh", .domain:".douyin.com", .path:"/"])!
+        precondition(!DouyinMallSession.loginVerified(sample + [freshID], excluding: ["synthetic"]))
+        precondition(DouyinMallSession.loginVerified([freshID], excluding: ["synthetic"]))
         func allowed(_ address: String, _ consent: Bool) -> [String] {
             DouyinMallSession.authorizedCookies(sample, destination: address, consent: consent).map(\.name)
         }

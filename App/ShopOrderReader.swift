@@ -17,6 +17,17 @@ struct ShopSyncStatus: View {
 }
 
 enum DouyinMallSession {
+    static func loginDomain(_ domain: String) -> Bool {
+        let host = domain.lowercased()
+        return host == "douyin.com" || host.hasSuffix(".douyin.com")
+    }
+
+    static func loginVerified(_ cookies: [HTTPCookie], excluding previous: Set<String>) -> Bool {
+        let live = authorizedCookies(cookies, destination: listURL, consent: true)
+        let ids = Set(live.filter { $0.name == "sessionid" }.map { $0.value })
+        return ids.count == 1 && ids.isDisjoint(with: previous)
+    }
+
     struct Snapshot: Codable {
         struct Field: Codable {
             let name, value, domain: String

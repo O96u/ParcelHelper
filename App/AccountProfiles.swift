@@ -159,6 +159,36 @@ struct ParcelAccountProfile: Codable, Identifiable, Hashable {
     static func webStore(for platform: String, accountID: String? = nil) -> WKWebsiteDataStore {
         websiteDataStore(for: accountID ?? activeID(for: platform))
     }
+    // Explicit login must never be satisfied by automatic Keychain recovery.
+    static func verifyLogin(_ platform: String, accountID: String) async -> Bool {
+        guard platform == "douyin" else { return await hasSession(platform, accountID: accountID) }
+        let cookies = await websiteDataStore(for: accountID).httpCookieStore.allCookies()
+        return DouyinMallSession.loginVerified(cookies, excluding: priorSessions[accountID] ?? [])
+    }
+
+    private static var priorSessions: [String: Set<String>] = [:]
+
+    static func prepareDouyinLogin(_ id: String) async -> Bool {
+        let store = websiteDataStore(for: id)
+        let saved = DouyinSessionVault.load(id)
+        let cookies = await store.httpCookieStore.allCookies()
+        let scoped = cookies.filter { DouyinMallSession.loginDomain($0.domain) }
+        priorSessions[id, default: []].formUnion((saved + scoped).filter { $0.name == "sessionid" }.map { $0.value })
+        DouyinSessionVault.clear(id)
+        UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(id))
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records: [WKWebsiteDataRecord] = await withCheckedContinuation { continuation in
+            store.fetchDataRecords(ofTypes: types) { continuation.resume(returning: $0) }
+        }
+        let targets = records.filter { DouyinMallSession.loginDomain($0.displayName) }
+        if !targets.isEmpty { await store.removeData(ofTypes: types, for: targets) }
+        for cookie in scoped { await store.httpCookieStore.deleteCookie(cookie) }
+        let remaining = await store.httpCookieStore.allCookies()
+        return !remaining.contains { $0.name == "sessionid" && DouyinMallSession.loginDomain($0.domain) }
+    }
+
+    static func endDouyinLogin(_ id: String) { priorSessions[id] = nil }
+
     static func hasSession(_ platform: String, accountID: String) async -> Bool {
         let kind = canonical(platform)
         if kind == "fengchao" { return NativeFengchao.hasSession(for: accountID) }
@@ -725,6 +755,7 @@ struct MultiAccountPage: View {
     @State private var revision = 0
     @State private var validAccounts: Set<String> = []
     @State private var accountsLoaded = false
+    @State private var preparedDouyinID: String?
     @State private var loginAccount: ParcelAccountProfile?
     @State private var draftAccount: ParcelAccountProfile?
     @State private var confirmingLoginID: String?
@@ -842,6 +873,10 @@ struct MultiAccountPage: View {
             if phase == .active { Task { await reload() } }
         }
         .sheet(item: $loginAccount, onDismiss: {
+            if let id = preparedDouyinID {
+                ParcelAccounts.endDouyinLogin(id)
+                preparedDouyinID = nil
+            }
             let unfinished = draftAccount
             draftAccount = nil
             loginError = nil
@@ -947,7 +982,7 @@ struct MultiAccountPage: View {
         confirmingLoginID = account.id
         Task { @MainActor in
             defer { confirmingLoginID = nil }
-            let valid = await ParcelAccounts.hasSession(kind, accountID: account.id)
+            let valid = await ParcelAccounts.verifyLogin(kind, accountID: account.id)
             guard loginAccount?.id == account.id else { return }
             guard valid else {
                 loginError = "尚未验证登录成功。请在当前平台页面完成验证；未授权的账号不会保存。"
@@ -1024,13 +1059,26 @@ struct MultiAccountPage: View {
             Divider()
             HStack(spacing: 10) {
                 Button {
+                    if kind == "douyin" && (busy != nil || loginAccount != nil) { return }
                     if kind == "taobao" || kind == "sf" || kind == "jd" || ShopOrderReader.supports(kind) {
                         ParcelAccounts.invalidateSync(account.id)
                         if kind == "sf" { SFRouteAuthorization.clear(account.id) }
                     }
                     if kind == "douyin" {
-                        DouyinSessionVault.clear(account.id)
-                        UserDefaults.standard.removeObject(forKey: DouyinMallSession.preference(account.id))
+                        busy = account.id
+                        Task { @MainActor in
+                            defer { busy = nil }
+                            guard await ParcelAccounts.prepareDouyinLogin(account.id),
+                                  ParcelAccounts.canSync(kind, accountID: account.id) else {
+                                ParcelAccounts.endDouyinLogin(account.id)
+                                notice = "旧登录会话未能清除，请稍后重试。"
+                                await reload()
+                                return
+                            }
+                            preparedDouyinID = account.id
+                            loginAccount = account
+                        }
+                        return
                     }
                     loginAccount = account
                 } label: {
@@ -1038,6 +1086,7 @@ struct MultiAccountPage: View {
                           systemImage: "person.crop.circle")
                 }
                 .buttonStyle(.bordered)
+                .disabled(kind == "douyin" && busy != nil)
                 Button {
                     Task { await syncAccount(account) }
                 } label: {
