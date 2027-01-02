@@ -1,7 +1,10 @@
-Run: https://github.com/O96u/ParcelHelper/actions/runs/45361129258
-Commit: 3fef9e56bca0ae84c7b72bda35b5d68c22703442
+Run: https://github.com/O96u/ParcelHelper/actions/runs/53242717513
+Commit: 171b7c7597ca4790f9f547e1eb73e8558a7c2abc
 Ref: refs/heads/main
-Date: 2026-11-24T09:05:32Z
+Date: 2027-01-02T03:39:44Z
 
 Error excerpts:
-No xcodebuild.log: failure happened before/during another step.
+444:/Users/runner/work/ParcelHelper/ParcelHelper/Shared/Storage.swift:194:17: error: cannot find 'ParcelNotifications' in scope
+459:/Users/runner/work/ParcelHelper/ParcelHelper/Shared/Storage.swift:307:36: error: cannot find 'ParcelNotifications' in scope
+462:/Users/runner/work/ParcelHelper/ParcelHelper/Shared/Storage.swift:321:32: error: cannot find 'ParcelNotifications' in scope
+474:** BUILD FAILED **
