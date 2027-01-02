@@ -174,7 +174,9 @@ struct PddOrderSyncPage: View {
         p.code = code
         p.latest = order.latest ?? order.status
         p.tracks = order.tracks ?? []
-        p.arrived = !code.isEmpty
+        let scan = TrackMerge.latest(p.tracks)?.text ?? p.latest
+        if Parcel.intermediateStage(scan) != nil { p.code = "" }
+        p.arrived = !p.code.isEmpty
         return p
     }
 }
@@ -591,7 +593,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
                     var item = index.map { enriched[$0] } ?? order
                     let newest = TrackMerge.latest(item.tracks ?? [])
                     let status = Parcel.trackingStatus(newest?.text ?? item.latest ?? "", reported: newest?.status)
-                    guard (item.pickupCode ?? "").isEmpty, status == nil || status == .pending,
+                    guard Parcel.intermediateStage(newest?.text ?? item.latest ?? "") == nil,
+                          (item.pickupCode ?? "").isEmpty, status == nil || status == .pending,
                           !ShipmentImport.cancelledWaybill(item.latest ?? ""),
                           !ShipmentImport.reverseShipment(item.latest ?? "") else { continue }
                     item.pickupCode = hint.code
@@ -913,6 +916,8 @@ private struct PddOrdersWebView: UIViewRepresentable {
             if(!matchesTarget(sh))return '';
             const state=string(newest.info||newest.desc||newest.content||newest.description||newest.status_desc);
             if(/已取件|已领取|本人签收|退回|退货|已取消|已妥投/.test(state))return '';
+            // Do not expose a warehouse handoff number as a customer PIN.
+            if(/中转仓|转运仓|仓库正在验收|仓库验收中|等待分拣|正在分拣|分拣中|分拣完成后|(?:正在|待|将为您)送货[进入]村|送货[进入]村中/.test(state||latest))return '';
             if(!/待取件|待领取|已入柜/.test(state)&&/运输中|派送中|已发往|已离开/.test(state))return '';
             const hint=window.__phCabinet;
             for(const raw of [sameParcel(newest)&&newest.pc,sameParcel(cabinet)&&cabinet.code,

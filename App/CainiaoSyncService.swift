@@ -212,7 +212,11 @@ import CryptoKit
                 parcel.providerEvent = parcel.providerEvent ?? arrival ?? signed
                 parcel.latest = raw == "AGENT_SIGN" && parcel.summaryStatus == .signed ? "已签收" : (cainiaoStatusLabel(status) ?? status)
                 // A code can survive delivery or be allocated before arrival.
-                if parcel.summaryStatus == nil && ((atStation && (arrival != nil || !parcel.code.isEmpty)) || (raw.isEmpty && !parcel.code.isEmpty)) {
+                let detailText = SyncJSON.first(pkg, ["lastLogisticDetail", "last_logistic_detail"])
+                if let transfer = [detailText, status].first(where: { Parcel.intermediateStage($0) != nil }) {
+                    parcel.latest = transfer
+                    parcel.summaryStatus = Parcel.trackingStatus(transfer, summary: parcel.summaryStatus)
+                } else if parcel.summaryStatus == nil && atStation && arrival != nil {
                     parcel.summaryStatus = .pending
                 }
                 parcel.arrived = parcel.summaryStatus == .pending
@@ -282,6 +286,12 @@ import CryptoKit
                     if useDetail {
                         if out[index].code.isEmpty && !detail.pickup.isEmpty { out[index].code = detail.pickup }
                         out[index].summaryStatus = detail.summaryStatus ?? out[index].summaryStatus
+                    }
+                    if let top = TrackMerge.latest(detail.nodes), Parcel.intermediateStage(top.text) != nil {
+                        out[index].code = ""
+                        out[index].arrived = false
+                        out[index].arrivalTime = nil
+                        out[index].summaryStatus = detail.summaryStatus
                     }
                     out[index].tracks = detail.nodes
                     out[index].emptyCainiaoDetail = detail.empty || (out[index].emptyCainiaoDetail && detail.status.isEmpty && detail.nodes.isEmpty)
@@ -408,7 +418,10 @@ import CryptoKit
                     let found = list.compactMap { item -> TrackNode? in
                         let raw = SyncJSON.first(item, ["standerdDesc", "standardDesc",
                             "statusDesc", "desc", "content", "description", "action", "status"])
-                        let text = cainiaoCancelled(item) ? "已取消" : (cainiaoStatusLabel(raw) ?? raw)
+                        // The generic status can read “待取件” while the actual scan describes a warehouse.
+                        let detail = SyncJSON.first(item, ["desc", "content", "description"])
+                        let scan = Parcel.intermediateStage(detail) != nil ? detail : raw
+                        let text = cainiaoCancelled(item) ? "已取消" : (cainiaoStatusLabel(scan) ?? scan)
                         guard !text.isEmpty else { return nil }
                         return TrackNode(time: SyncJSON.first(item,
                             ["time", "ocurrTimeStr", "occurTimeStr", "gmtCreate", "statusTime"]),
@@ -462,6 +475,9 @@ import CryptoKit
                     if !pickup.isEmpty { break }
                 }
                 if pickup.isEmpty { pickup = TrackMerge.pickupInRoute(sorted) ?? "" }
+            }
+            if let top = sorted.first, Parcel.intermediateStage(top.text) != nil {
+                return (company, sorted, top.text, state, empty, "")
             }
             return (company, sorted, status, summaryStatus, empty, pickup)
         }

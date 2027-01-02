@@ -150,7 +150,7 @@ import WidgetKit
                     existing.pickedByUser = parcel.pickedByUser
                     existing.pickedAt = parcel.pickedAt ?? existing.pickedAt
                 }
-                if existing.arrivedAt == nil { existing.arrivedAt = parcel.arrivedAt }
+                if existing.arrivedAt == nil && !existing.inTransfer && !parcel.inTransfer { existing.arrivedAt = parcel.arrivedAt }
                 if existing.closed == nil { existing.closed = parcel.closed }
                 if existing.srcApp == nil { existing.srcApp = parcel.srcApp }
                 if existing.source == nil { existing.source = parcel.source }
@@ -184,7 +184,18 @@ import WidgetKit
         }
         snapshot.parcels = Self.collapseExactDuplicates(snapshot.parcels)
         // Migrate station names already present in the existing parcel database.
-        if discoverStations() { persist() }
+        var corrected = false
+        for index in snapshot.parcels.indices {
+            var parcel = snapshot.parcels[index]
+            guard parcel.inTransfer, !parcel.pickedByUser, parcel.status != 2, parcel.closed == nil else { continue }
+            parcel.clearPickup()
+            if parcel != snapshot.parcels[index] {
+                snapshot.parcels[index] = parcel
+                ParcelNotifications.cancel(parcel.uuid)
+                corrected = true
+            }
+        }
+        if discoverStations() || corrected { persist() }
     }
     func homeWidgetSnapshot() -> HomeWidgetSnapshot {
         Self.makeWidgetSnapshot(snapshot, lastSync: UserDefaults.standard.double(forKey: "native.home.lastRefresh"))
@@ -293,6 +304,7 @@ import WidgetKit
         var indices = Dictionary(next.parcels.enumerated().map { ($0.element.uuid, $0.offset) }, uniquingKeysWith: { first, _ in first })
         var inserted: [Parcel] = []
         for parcel in parcels {
+            if parcel.inTransfer { ParcelNotifications.cancel(parcel.uuid) }
             if let index = indices[parcel.uuid] {
                 if index < next.parcels.count { next.parcels[index] = parcel }
                 else { inserted[index - next.parcels.count] = parcel }
@@ -306,6 +318,7 @@ import WidgetKit
         persist()
     }
     func upsert(_ parcel: Parcel, persistNow: Bool = true) {
+        if parcel.inTransfer { ParcelNotifications.cancel(parcel.uuid) }
         if let i = snapshot.parcels.firstIndex(where: { $0.uuid == parcel.uuid }) {
             snapshot.parcels[i] = parcel
         } else {

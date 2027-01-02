@@ -660,12 +660,12 @@ enum CarrierFeed {
         ["cainiao", "fengchao", "mi", "jdexpress", "sf"].contains(source ?? "")
     }
     static func arrivalKind(_ text: String) -> String {
-        let noPickup = ["转运中心", "分拨中心", "集散中心", "运转中心", "揽收", "正在派送", "派件中"]
+        if Parcel.intermediateStage(text) != nil { return "transit" }
         // "已签收" can mean an express station signed on behalf of the user.
         // Only unequivocal pickup wording should mark an item as collected.
         if Parcel.confirmsRecipientPickup(text) { return "picked" }
         if Parcel.confirmsStationSignature(text) { return "signed" }
-        if noPickup.contains(where: { text.contains($0) }) { return "transit" }
+        if text.contains("揽收") { return "transit" }
         if Parcel.isStationArrival(text) || ["凭取件码", "请及时领取"].contains(where: text.contains) { return "arrived" }
         return "transit"
     }
@@ -707,7 +707,10 @@ enum CarrierFeed {
             if !row.accountID.isEmpty && row.source != "mi",
                !ParcelAccounts.canSync(row.source, accountID: row.accountID) { continue }
             let mail = Parcel.waybill(row.mailNo)
-            let code = normalizedCode(row.code)
+            let newestNode = TrackMerge.latest(row.tracks)
+            let routeText = newestNode?.text ?? (row.latest.isEmpty ? row.orderStatus : row.latest)
+            let intermediate = Parcel.intermediateStage(routeText) != nil
+            let code = intermediate ? "" : normalizedCode(row.code)
             let jdCancellation = cancelledJD(row)
             if row.source == "jd", !jdCancellation,
                cancelledOrders.contains(row.accountID + ":" + row.orderID) { continue }
@@ -729,13 +732,14 @@ enum CarrierFeed {
             else { continue }
             // Latest provider state takes precedence over old route events.
             let currentStatus = row.latest.isEmpty ? (row.tracks.first?.text ?? "") : row.latest
-            let newestNode = TrackMerge.latest(row.tracks)
             let newestTrack = newestNode?.text ?? ""
             let trackingStatus = Parcel.trackingStatus(newestNode?.text ?? currentStatus,
                                                        reported: newestNode?.status, summary: row.summaryStatus)
             let trackKind = arrivalKind(newestTrack)
             let kind = trackKind == "picked" ? "picked" : (trackKind == "arrived" ? "arrived" : arrivalKind(currentStatus))
-            let wasArrived = row.arrived || (!code.isEmpty && codeKey(code) != codeKey(mail)) || kind == "arrived" || trackingStatus == .pending
+            let stationFeed = row.pddStation?.hasPickupCode == true || row.source == "fengchao"
+            let wasArrived = !intermediate && (trackingStatus == .pending || kind == "arrived" ||
+                (row.arrived && (stationFeed || !ShipmentImport.movingEvidence(routeText))))
             let signals = [row.latest, newestTrack, row.orderStatus]
             let cancelled = signals.contains(where: ShipmentImport.cancelledWaybill)
             let reverse = row.source == "pdd" && (row.summaryStatus == .returned ||
@@ -936,18 +940,30 @@ enum CarrierFeed {
                     p.courierStationUuid = station.id
                 }
             }
-            let shouldStoreCode = !code.isEmpty && codeKey(code) != codeKey(mail)
+            let incomingDate = newestNode.flatMap { TrackMerge.date($0.time) } ?? row.providerEvent
+            let existingDate = TrackMerge.latest(p.trackNodes).flatMap { TrackMerge.date($0.time) }
+            let stale = incomingDate.map { $0 < (existingDate ?? .distantPast) } ?? false
+            var scans = row.tracks
+            if scans.isEmpty, let event = row.providerEvent, !routeText.isEmpty, intermediate || wasArrived {
+                scans = [TrackNode(time: String(Int(event.timeIntervalSince1970)), text: routeText,
+                                   status: intermediate ? nil : row.summaryStatus)]
+            }
+            TrackMerge.apply(to: &p, nodes: scans,
+                             summary: row.latest.isEmpty ? row.orderStatus : row.latest, summaryStatus: row.summaryStatus,
+                             preferIncomingOnTie: preferOrder)
+            // A second source may supply the missing code for the same pickup leg.
+            let supplementsPickup = p.isPending && p.displayCode.isEmpty && row.tracks.isEmpty &&
+                !p.trackNodes.contains { Parcel.intermediateStage($0.text) != nil }
+            let acceptArrival = wasArrived && (!stale || supplementsPickup) && !p.inTransfer
+            let shouldStoreCode = acceptArrival && !code.isEmpty && codeKey(code) != codeKey(mail)
             if shouldStoreCode {
-                if p.displayCode.isEmpty || row.pddStation != nil {
+                if p.code.isEmpty || p.code == p.mailNo || row.pddStation != nil {
                     if !p.displayCode.isEmpty && !p.codes.contains(p.code) { p.codes.append(p.code) }
                     p.code = code
                 }
                 if !p.codes.contains(where: { codeKey($0) == codeKey(code) }) { p.codes.append(code) }
                 p.codes = Array(p.codes.prefix(3))
             }
-            TrackMerge.apply(to: &p, nodes: row.tracks,
-                             summary: row.latest.isEmpty ? row.orderStatus : row.latest, summaryStatus: row.summaryStatus,
-                             preferIncomingOnTie: preferOrder)
             if !row.tracks.isEmpty || verifiedOrderProgress {
                 p.trackUpdatedAt = Date().timeIntervalSince1970 * 1000
             }
@@ -959,11 +975,11 @@ enum CarrierFeed {
                     if p.pickedAt == nil, let node = TrackMerge.latest(p.trackNodes),
                        Parcel.trackingStatus(node.text, reported: node.status) == .picked,
                        let date = TrackMerge.date(node.time) { p.pickedAt = date.timeIntervalSince1970 * 1000 }
-                } else if !p.isDone && !p.isSigned && wasArrived && p.arrivedAt == nil {
+                } else if !p.isDone && !p.isSigned && acceptArrival && p.arrivedAt == nil {
                     p.arrivedAt = row.arrivalTime ?? Date().timeIntervalSince1970 * 1000
                 }
             }
-            if wasArrived { p.eta = nil; p.etaAt = nil }
+            if acceptArrival { p.eta = nil; p.etaAt = nil }
             if p.pickedByUser { p.status = 2 }
             // Missing title, ETA, source app, order ID or receiver changes
             // here previously caused genuine server updates to be discarded.
@@ -1303,6 +1319,7 @@ enum CarrierFeed {
         var best: NativeTrackLookup?
         var bestDate: Date?
         var pickup = ""
+        var pickupEvent: TrackNode?
         var scans: [TrackNode] = []
         var contributors: [(String, String, Int)] = []
         for platform in (firstPdd ? ["pdd", "taobao"] : ["taobao", "pdd"]) {
@@ -1347,7 +1364,10 @@ enum CarrierFeed {
                 guard ParcelAccounts.canSync(platform, accountID: id), generation == ParcelAccounts.syncGeneration(id) else { continue }
                 contributors.append((platform, id, generation))
                 let date = TrackMerge.latest(result.nodes).flatMap { TrackMerge.date($0.time) }
-                if !result.pickupCode.isEmpty && pickup.isEmpty { pickup = result.pickupCode }
+                if !result.pickupCode.isEmpty && pickup.isEmpty {
+                    pickup = result.pickupCode
+                    pickupEvent = TrackMerge.latest(result.nodes)
+                }
                 scans.append(contentsOf: result.nodes)
                 // An unscoped manual search must not fan out after a useful hit.
                 if accountIDs.isEmpty && !result.nodes.isEmpty && (date ?? .distantPast) >= (newerThan ?? .distantPast) { return result }
@@ -1364,10 +1384,15 @@ enum CarrierFeed {
         combined.nodes = TrackMerge.ordered(scans)
         let latest = combined.nodes.first
         let state = Parcel.trackingStatus(latest?.text ?? combined.latest, reported: latest?.status, summary: combined.summaryStatus)
-        if state == .picked || state == .signed || state == .delivered {
+        if Parcel.intermediateStage(latest?.text ?? combined.latest) != nil {
+            combined.pickupCode = ""
+            combined.summaryStatus = state
+            combined.latest = latest?.text ?? combined.latest
+        } else if state == .picked || state == .signed || state == .delivered {
             combined.pickupCode = ""
         } else if combined.pickupCode.isEmpty && state == .pending {
-            combined.pickupCode = pickup
+            combined.pickupCode = TrackMerge.pickupInRoute(combined.nodes) ??
+                (TrackMerge.samePickupLeg(from: pickupEvent, through: combined.nodes) ? pickup : "")
         }
         return combined
     }

@@ -72,11 +72,8 @@ enum ParcelNotifications {
         let isNewPickup = alreadyKnown && isPending && !wasPending && !wasDone
         let isNewSignature = alreadyKnown && isSigned && !wasSigned && !wasDone
         let isNewCompletion = alreadyKnown && current.isDone && !wasDone
-        let isOutForDelivery = ["派送中", "正在派送", "开始派送", "派件中", "正在投递", "配送中", "派送员"]
-            .contains(where: latest.contains)
-        let isTransit = ["运输中", "运输至", "已发出", "已到达", "到达", "离开",
-                         "已揽收", "转运", "分拨", "中转", "下一站", "在途"]
-            .contains(where: latest.contains)
+        let isOutForDelivery = current.isTransit && current.shippingStage == .dispatch
+        let isTransit = ShipmentImport.movingEvidence(latest) || latest.contains("下一站")
 
         let title: String
         let category: String

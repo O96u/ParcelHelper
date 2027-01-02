@@ -4,6 +4,71 @@ import Foundation
 /// Tests/ParcelModelTests.swift -o /tmp/parcel-model-tests && /tmp/parcel-model-tests
 @main
 struct ParcelModelTests {
+    static func testVillageTransfer() {
+        let warehouse = "您的快件已到达【武区拼多多进村中转仓】，仓库正在验收中，分拣完成后将为您送货进村，请耐心等待"
+        let transfer = TrackNode(time: "1800000100", text: warehouse, status: .pending)
+        let old = TrackNode(time: "1800000000", text: "【甲驿站】待取件，取件码：123456")
+        for source in ["pdd", "cainiao", "taobao", "jd", "jdexpress", "sf", "douyin", "vmall", "mistore"] {
+            var p = Parcel()
+            p.source = source
+            p.mailNo = "ZT1234567890"
+            p.trackNodes = [old, transfer]
+            p.trackLatest = "已到达驿站，待取件"
+            p.trackSummaryStatus = .signed
+            p.arrivedAt = 1
+            p.code = "123456"
+            p.codes = [p.code]
+            precondition(p.isTransit && !p.isPending && p.displayCode.isEmpty && p.displayStatus == "运输中")
+            precondition(p.currentTrackingText == warehouse)
+            TrackMerge.apply(to: &p, nodes: [old], summary: old.text, summaryStatus: .pending)
+            precondition(p.code.isEmpty && p.codes.isEmpty && p.arrivedAt == nil && p.isTransit)
+            TrackMerge.apply(to: &p, nodes: [], summary: "待取件", summaryStatus: .pending)
+            precondition(p.isTransit && TrackMerge.pickupInRoute(p.trackNodes) == nil)
+            let dispatch = TrackNode(time: "1800000200", text: "正在送货进村")
+            TrackMerge.apply(to: &p, nodes: [dispatch], summary: "已到站", summaryStatus: .pending)
+            precondition(p.displayStatus == "派送中" && p.isTransit && p.displayCode.isEmpty)
+            let arrival = TrackNode(time: "1800000300", text: "已到达村级服务站，请取件")
+            TrackMerge.apply(to: &p, nodes: [arrival], summary: arrival.text)
+            precondition(p.isPending && p.displayCode.isEmpty)
+            let pin = TrackNode(time: "1800000400", text: "【乙驿站】待取件，取件码：654321")
+            TrackMerge.apply(to: &p, nodes: [pin], summary: pin.text)
+            precondition(p.isPending && p.displayCode == "654321")
+            TrackMerge.apply(to: &p, nodes: [transfer], summary: warehouse)
+            precondition(p.isPending && p.displayCode == "654321")
+            let end = TrackNode(time: "1800000500", text: "您已取走")
+            TrackMerge.apply(to: &p, nodes: [end], summary: end.text)
+            precondition(p.isDone && p.displayCode.isEmpty)
+        }
+        precondition(ShipmentImport.cainiaoState(raw: "AGENT_SIGN", label: warehouse, station: true, signed: Date()) == nil)
+        precondition(Parcel.trackingStatus(warehouse, reported: .pending, summary: .returned) == .returned)
+        precondition(Parcel.trackingStatus("已到达进村中转仓，待取件", reported: .signed) == nil)
+        let village = TrackNode(time: "1800000300", text: "【甲驿站】待取件")
+        let other = TrackNode(time: "1800000400", text: "【乙驿站】待取件")
+        precondition(!TrackMerge.samePickupLeg(from: old, through: [village, transfer, old]))
+        precondition(!TrackMerge.samePickupLeg(from: village, through: [other, village]))
+        precondition(TrackMerge.samePickupLeg(from: old, through: [village, old]))
+        let unnamed = TrackNode(time: village.time, text: "已到驿站，待取件")
+        let described = TrackNode(time: village.time, text: "快件已到驿站，待取件")
+        precondition(TrackMerge.samePickupLeg(from: unnamed, through: [described, unnamed]))
+        var replay = Parcel()
+        TrackMerge.apply(to: &replay, nodes: [old], summary: old.text)
+        precondition(replay.displayCode == "123456")
+        TrackMerge.apply(to: &replay, nodes: [transfer, village, old], summary: village.text)
+        precondition(replay.isPending && replay.displayCode.isEmpty && replay.codes.isEmpty)
+        var simple = Parcel()
+        simple.code = "123456"
+        precondition(simple.isPending && simple.displayCode == "123456")
+        simple.source = "pdd"
+        simple.mailNo = "ZT1234567890"
+        precondition(simple.isTransit && simple.displayCode.isEmpty)
+        simple.trackLatest = "已到达配送中心"
+        precondition(simple.displayStatus == "运输中")
+        simple.trackLatest = "已揽收"
+        precondition(simple.displayStatus == "已揽收")
+        simple.trackLatest = "正在打包"
+        precondition(simple.displayStatus == "待发货")
+    }
+
     static func testPickupKeywords() {
         let defaults = UserDefaults.standard
         let pending = defaults.object(forKey: PickupKeywords.pendingKey)
@@ -39,6 +104,7 @@ struct ParcelModelTests {
         precondition(ShipmentImport.cainiaoState(raw: "AGENT_SIGN", label: "待取件", station: true, signed: now) == .pending)
         precondition(TrackMerge.date("2025-01-03") != nil)
         testPickupKeywords()
+        testVillageTransfer()
         var delegated = Parcel()
         delegated.source = "pdd"
         delegated.linkedAccounts = ["friend", "buyer"]

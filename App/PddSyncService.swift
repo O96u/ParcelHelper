@@ -209,6 +209,12 @@ import WebKit
                         }
                     }
                 }
+                if Parcel.intermediateStage(TrackMerge.latest(p.tracks)?.text ?? p.latest) != nil {
+                    p.code = ""
+                    p.arrived = false
+                    p.pddStation?.hasPickupCode = false
+                    if p.summaryStatus == .pending || p.summaryStatus == .signed { p.summaryStatus = nil }
+                }
                 if p.mailNo.isEmpty, p.arrived, p.orderStatus.isEmpty, !order.isEmpty {
                     guard byOrder[order]?.count == 1 else { continue }
                     let matches = existing.filter { $0.pddOrder(for: accountID) == order }
@@ -301,6 +307,7 @@ import WebKit
         let fields = ["shipping_status_desc", "status_desc", "package_status_desc", "shippingStatusDesc", "statusDesc", "packageStatusDesc", "status", "shipping_status"]
         for field in fields {
             let label = SyncJSON.str(row[field])
+            if Parcel.intermediateStage(label) != nil { return (nil, label) }
             if Parcel.confirmsDropoff(label) { return (.signed, label) }
             if let value = TrackingStatus(logisticsLabel: label) { return (value, label) }
         }
@@ -316,6 +323,7 @@ import WebKit
         }
         let newest = rows.max { timestamp($0) < timestamp($1) } ?? [:]
         let text = SyncJSON.first(newest, ["info", "desc", "content", "description"])
+        guard Parcel.intermediateStage(text.isEmpty ? pddStatus(shipping).label : text) == nil else { return "" }
         let state = Parcel.trackingStatus(text, reported: pddStatus(newest).value)
         if let state, state != .pending { return "" }
         if let summary = pddStatus(shipping).value, summary != .pending,
@@ -433,6 +441,9 @@ import WebKit
         if let latest = TrackMerge.latest(nodes), (status.value == nil || status.value == .signed),
            Parcel.trackingStatus(latest.text, reported: latest.status) == .pending {
             status = (.pending, latest.text)
+        }
+        if let top = TrackMerge.latest(nodes), Parcel.intermediateStage(top.text) != nil {
+            status = (Parcel.trackingStatus(top.text, reported: top.status, summary: status.value), top.text)
         }
         let code = pddPickup(shipping)
         let forecast = SyncJSON.dict(shipping["time_forecast"])

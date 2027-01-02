@@ -275,7 +275,14 @@ struct NativeTrackLookup {
             throw CancellationError()
         }
         if recordHistory && !backgroundOnly { remember(mail) }
-        return result
+        let top = TrackMerge.latest(result.nodes)
+        let label = top?.text ?? result.latest
+        guard Parcel.intermediateStage(label) != nil else { return result }
+        var corrected = result
+        corrected.latest = label
+        corrected.summaryStatus = Parcel.trackingStatus(label, reported: top?.status, summary: result.summaryStatus)
+        corrected.pickupCode = ""
+        return corrected
     }
 
     private static func performLookup(_ mail:String, source:String?=nil, shipperCode:String="",
@@ -364,8 +371,10 @@ struct NativeTrackLookup {
                 if let latest = direct.nodes.first {
                     direct.latest = latest.text
                     let state = Parcel.trackingStatus(latest.text, reported: latest.status)
-                    if state == .pending || (state == nil && native.summaryStatus == .pending && webParcel?.isPending == true) {
-                        direct.pickupCode = native.pickupCode.isEmpty ? TrackMerge.pickupInRoute(direct.nodes) ?? "" : native.pickupCode
+                    if Parcel.intermediateStage(latest.text) == nil,
+                       state == .pending || (state == nil && native.summaryStatus == .pending && webParcel?.isPending == true) {
+                        let sameLeg = TrackMerge.samePickupLeg(from: TrackMerge.latest(native.nodes), through: direct.nodes)
+                        direct.pickupCode = TrackMerge.pickupInRoute(direct.nodes) ?? (sameLeg ? native.pickupCode : "")
                     }
                 }
                 if usable(direct) { return direct }

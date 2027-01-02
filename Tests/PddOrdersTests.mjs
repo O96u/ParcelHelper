@@ -67,6 +67,20 @@ assert.equal((await pcRoute([older,newer])).pickupCode,'2号柜123456');
 assert.equal((await pcRoute([older,{...newer,info:'已取件'}])).pickupCode,'');
 assert.equal((await pcRoute([{...newer,trackingNumber:'SF999999999'}])).pickupCode,'');
 assert.equal((await pcRoute([{...newer,pc:'2号柜13800000000'}])).pickupCode,'');
+// #37: a village transfer warehouse can have both a preallocated PIN and
+// an older pickup scan. Neither is a customer-facing pickup.
+const village = '您的快件已到达【武区拼多多进村中转仓】，仓库正在验收中，分拣完成后将为您送货进村，请耐心等待';
+for (const info of [village, '已到达入村中转仓，待取件', '正在送货进村', '等待分拣', '正在送货入村']) {
+  const scan = {...newer, info};
+  for (const traces of [[older,scan],[scan,older]]) {
+    const shipment = await existing({shipping:{trackingNumber:'SF123456789',traces,
+      pick_code:'888888',cabinetData:{code:'777777'},timeForecast:{traceStatusDesc:'待取件'}}});
+    assert.equal(shipment.pickupCode,'',info);
+    assert.equal(shipment.tracks[0].text,info);
+  }
+}
+const villageEnd = {...newer,timestamp:1800000300,info:'已到达村级服务站，请取件',pc:'987654'};
+assert.equal((await pcRoute([{...newer,info:village},villageEnd])).pickupCode,'987654');
 const sibling = {trackingNumber:'SF999999999',traces:[{info:'运输中'}]};
 assert.equal((await existing({shipping:sibling})).mailNo,'');
 assert.equal((await existing({shipping:{orderSn:'261229-123457',trackingNumber:'SF123456789'}})).mailNo,'');

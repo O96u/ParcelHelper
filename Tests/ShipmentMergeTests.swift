@@ -690,6 +690,44 @@ enum PddSingleOrderReader {
         Sync.merge([sibling])
         let ambiguous = try await Sync.pddPackages(accountID: "buyer")
         precondition(!ambiguous.contains { !$0.code.isEmpty })
+        // #37. Feed the same mail through the real offline PDD and Cainiao decoders.
+        store.snapshot = Snapshot()
+        let warehouse = "您的快件已到达【武区拼多多进村中转仓】，仓库正在验收中，分拣完成后将为您送货进村，请耐心等待"
+        Sync.response = ["shipping": ["tracking_number": mail, "status_desc": "待取件",
+            "cabinetData": ["code": "777777"], "traces": [
+                ["timestamp": now, "info": warehouse, "pc": "888888"]
+            ]]]
+        Sync.item = ["order_sn": "order2", "tracking_number": mail, "pick_code": "123456"]
+        let transferring = try await Sync.pddPackages(accountID: "buyer")
+        precondition(transferring.first?.code == "" && transferring.first?.arrived == false)
+        Sync.pages = [["packages": [["mailNo": mail, "logisticsStatus": "AGENT_SIGN",
+            "logisticsStatusDesc": "待取件", "lastLogisticDetail": warehouse,
+            "packageStation": ["stationId": "A", "authCode": "999999"]]]]]
+        let transferringCN = try await Sync.cainiaoPackages(accountID: "shop", manual: false, warnings: &warnings, listOnly: true)
+        precondition(transferringCN.first?.code == "" && transferringCN.first?.arrived == false)
+        Sync.primary = ["data": ["result": ["mailNo": mail, "statusDesc": "待取件",
+            "packageStation": ["authCode": "999999"], "detailList": [
+                ["time": now, "statusDesc": "待取件", "desc": warehouse]
+            ]]]]
+        let transferDetail = await Sync.cainiaoTrack(mail)
+        precondition(transferDetail?.status == warehouse && transferDetail?.pickup == "" && transferDetail?.summaryStatus == nil)
+        var oldStation = station
+        oldStation.tracks = [TrackNode(time: String(Int(now)! - 60), text: "待取件，取件码：123456")]
+        oldStation.summaryStatus = .pending
+        oldStation.latest = "待取件"
+        for batch in [[oldStation] + transferring, transferring + [oldStation]] {
+            store.snapshot = Snapshot()
+            Sync.merge(batch)
+            Sync.merge(transferringCN + [oldStation])
+            precondition(store.snapshot.parcels.count == 1)
+            let corrected = store.snapshot.parcels[0]
+            precondition(corrected.isTransit && corrected.code.isEmpty && corrected.arrivedAt == nil)
+            var finalStation = oldStation
+            finalStation.tracks = [TrackNode(time: String(Int(now)! + 60), text: "已到达村级服务站，待取件")]
+            finalStation.code = "654321"
+            Sync.merge([finalStation])
+            precondition(store.snapshot.parcels[0].displayCode == "654321")
+        }
         print("PASS: cross-platform merge, buyer priority, station references and waybill isolation")
     }
 }

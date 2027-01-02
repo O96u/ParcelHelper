@@ -83,13 +83,14 @@ enum ShipmentImport {
     static func movingEvidence(_ text: String) -> Bool {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !["未发货", "未揽收", "等待揽收", "待揽收", "暂无物流", "取消", "作废"].contains(where: value.contains) else { return false }
-        return ["ACCEPT", "GOT", "TRANSPORT", "TRANSIT", "IN_TRANSIT", "DELIVERING", "DELIVERY", "DISPATCH"].contains(value)
+        return Parcel.intermediateStage(value) != nil || ["ACCEPT", "GOT", "TRANSPORT", "TRANSIT", "IN_TRANSIT", "DELIVERING", "DELIVERY", "DISPATCH"].contains(value)
             || ["已揽收", "已揽件", "已收件", "运输中", "派送中", "派件中", "配送中", "已发往", "已到达", "已离开", "正在派送", "已装车", "已发车"].contains(where: value.contains)
     }
 
     static func cainiaoState(raw: String, label: String, station: Bool,
                              signed: Date?) -> TrackingStatus? {
         if Parcel.confirmsRecipientPickup(label) || label == "已取件" { return .picked }
+        if Parcel.intermediateStage(label) != nil { return nil }
         if raw == "SIGN" || Parcel.confirmsPersonalSignature(label) { return .signed }
         if label.contains("待取") || Parcel.isStationArrival(label) { return .pending }
         if raw == "AGENT_SIGN" { return station ? .pending : .signed }
@@ -183,17 +184,40 @@ enum TrackMerge {
         return value.filter { !$0.isWhitespace }
     }
 
+    private static func pickupStation(_ text: String) -> String? {
+        guard let name = text.range(of: #"[^【】\[\]，。,:：\s]{1,28}(?:驿站|代收点|快递柜|自提点|自提柜|快递超市|取件点|村级服务站)"#, options: .regularExpression) else { return nil }
+        // “快件已到驿站” and “已到驿站” are descriptions, not station names.
+        let value = String(text[name]).replacingOccurrences(
+            of: #"^.*(?:已到达|已到|已送达|已放入|已存放至|已暂存至|已派送至|已存入|已进入)"#,
+            with: "", options: .regularExpression)
+        guard !["驿站", "代收点", "快递柜", "自提点", "自提柜", "快递超市", "取件点", "村级服务站"].contains(value) else { return nil }
+        return value
+    }
+
+    // Events are ordered newest first. Never borrow a PIN from before a
+    // transfer, or from another station on the same waybill.
+    static func samePickupLeg(from origin: TrackNode?, through events: [TrackNode]) -> Bool {
+        let start = origin.flatMap { date($0.time) }
+        let station = origin.flatMap { pickupStation($0.text) }
+        for event in events {
+            if let start, let stamp = date(event.time), stamp < start { break }
+            if Parcel.intermediateStage(event.text) != nil { return false }
+            if let station, let name = pickupStation(event.text), name != station { return false }
+            if event == origin { break }
+        }
+        return true
+    }
+
     // Search only the latest uninterrupted pickup leg. An older station may reuse a code.
     static func pickupInRoute(_ nodes: [TrackNode]) -> String? {
         var station: String?
         for node in nodes.prefix(10) {
             let text = node.text
-            guard !ShipmentImport.cancelledWaybill(text), !ShipmentImport.reverseShipment(text),
+            guard Parcel.intermediateStage(text) == nil, !ShipmentImport.cancelledWaybill(text), !ShipmentImport.reverseShipment(text),
                   !Parcel.confirmsRecipientPickup(text), !Parcel.confirmsFinalDelivery(text),
                   Parcel.trackingStatus(text, reported: node.status) == .pending ||
                     (node.status == nil && text.contains("凭取件码")) else { break }
-            if let name = text.range(of: #"[^【】\[\]，。,:：\s]{1,28}(?:驿站|代收点|快递柜|自提点|自提柜|快递超市|取件点)"#, options: .regularExpression) {
-                let current = String(text[name])
+            if let current = pickupStation(text) {
                 if let station, station != current { break }
                 station = current
             }
@@ -212,17 +236,29 @@ enum TrackMerge {
 
     static func apply(to parcel: inout Parcel, nodes: [TrackNode], summary: String,
                       summaryStatus: TrackingStatus? = nil, preferIncomingOnTie: Bool = false) {
+        // Discard stale pickup data before a later final arrival can reveal it.
+        if parcel.inTransfer { parcel.clearPickup() }
         let old = ordered(parcel.trackNodes)
         let incoming = ordered(nodes)
         let oldDate = old.first.flatMap { date($0.time) }
         let newDate = incoming.first.flatMap { date($0.time) }
         let accept: Bool
-        if let oldDate {
+        let movingScan = incoming.first.map { Parcel.intermediateStage($0.text) != nil } ?? false
+        let sameTime = oldDate == newDate && !old.isEmpty && !incoming.isEmpty
+        if sameTime, let candidate = incoming.first, movingScan != parcel.inTransfer {
+            // At the same timestamp a concrete transfer beats an ambiguous station flag.
+            let confirmed = Parcel.confirmsRecipientPickup(candidate.text) ||
+                Parcel.confirmsFinalDelivery(candidate.text) || candidate.status == .picked || candidate.status == .delivered
+            accept = confirmed || (movingScan && !parcel.isDone && !parcel.isSigned)
+        } else if let oldDate {
             accept = newDate.map { $0 > oldDate || (preferIncomingOnTie && $0 == oldDate) } ?? false
         } else {
             accept = old.isEmpty || newDate != nil || (preferIncomingOnTie && !incoming.isEmpty)
         }
-        // Only an explicit order feed may win a tie with a station feed.
+        if accept, !parcel.code.isEmpty || !parcel.codes.isEmpty || parcel.arrivedAt != nil,
+           !samePickupLeg(from: old.first, through: incoming) {
+            parcel.clearPickup()
+        }
         parcel.trackNodes = Array(ordered(accept ? incoming + old : old + incoming).prefix(60))
         if accept {
             let latest = incoming.first?.text ?? summary
@@ -244,6 +280,10 @@ enum TrackMerge {
            Parcel.isStationArrival(summary),
            parcel.canUseStationSummary(latest(parcel.trackNodes)) {
             parcel.trackLatest = summary
+        }
+        if parcel.inTransfer {
+            parcel.clearPickup()
+            return
         }
         if parcel.displayCode.isEmpty, parcel.isPending,
            let code = pickupInRoute(parcel.trackNodes), code != parcel.mailNo {
@@ -383,6 +423,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     var currentTrackingText: String { trackingText(for: TrackMerge.latest(trackNodes)) }
 
     private func trackingText(for node: TrackNode?) -> String {
+        if let node, Self.intermediateStage(node.text) != nil { return node.text }
         if let summary = trackLatest, Self.isStationArrival(summary), canUseStationSummary(node) {
             return summary
         }
@@ -392,7 +433,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     fileprivate func canUseStationSummary(_ node: TrackNode?) -> Bool {
         if let status = node?.status, status != .signed && status != .pending { return false }
         let text = node?.text ?? ""
-        return !Self.confirmsStationSignature(text) && !Self.confirmsFinalDelivery(text) &&
+        return Self.intermediateStage(text) == nil && !Self.confirmsStationSignature(text) && !Self.confirmsFinalDelivery(text) &&
             !Self.confirmsRecipientPickup(text) && !Self.isReturn(text)
     }
 
@@ -418,7 +459,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         let text = trackingText(for: node)
         let status = Self.trackingStatus(text, reported: node?.status, summary: trackSummaryStatus)
         // A courier's generic signature can refer to the station, not the recipient.
-        if status == .signed, pddStations?.values.contains(where: { $0.hasPickupCode }) == true, !displayCode.isEmpty,
+        if status == .signed, pddStations?.values.contains(where: { $0.hasPickupCode }) == true, !code.isEmpty, code != mailNo,
            !Self.confirmsStationSignature(text), !Self.confirmsFinalDelivery(text),
            !Self.confirmsRecipientPickup(text) { return .pending }
         return status
@@ -483,9 +524,65 @@ struct Parcel: Codable, Identifiable, Hashable {
                  "请凭", "请及时领取", "尚未领取", "未取件", "签收失败", "未妥投", "拒收", "物流异常", "派送异常", "配送异常"]
             .contains(where: value.contains) && !isReturn(value)
     }
+    // A transfer scan is not a customer pickup, even if a provider has
+    // preallocated a code or marked the intermediate warehouse as signed.
+    enum ShippingStage: String {
+        case preparing = "待发货", collected = "已揽收", moving = "运输中", dispatch = "派送中"
+    }
+
+    static func intermediateStage(_ text: String) -> ShippingStage? {
+        guard !text.isEmpty else { return nil }
+        let sorting = ["中转仓", "转运仓", "运转中心", "进村仓", "入村仓", "村级中转", "分拨中心", "转运中心", "中转中心", "集散中心",
+                       "仓库正在验收", "仓库验收中", "等待分拣", "正在分拣", "分拣中",
+                       "分拣完成后", "待送货进村", "待送货入村", "将为您送货进村", "将为您送货入村"]
+        let dispatch = ["派送中", "正在派送", "开始派送", "派件中", "正在投递",
+                        "正在配送", "正在派件", "送货进村中", "送货入村中", "正在送货进村",
+                        "正在送货入村", "二次派送中", "重新派送中"]
+        let outbound = dispatch.contains(where: text.contains) ||
+            (text.contains("配送中") && !text.contains("配送中心"))
+        let transfer = sorting.contains(where: text.contains)
+        let departed = ["已离开", "已发往", "已发车", "已装车", "已从驿站发出", "转运中", "重新运输"].contains(where: text.contains)
+        guard transfer || outbound || departed else { return nil }
+        if confirmsRecipientPickup(text) || confirmsFinalDelivery(text) || isReturn(text) ||
+           ["本人签收", "收件人签收", "拒收", "配送异常", "派送异常", "物流异常"].contains(where: text.contains) { return nil }
+        // A final stop can mention the warehouse it came from.
+        if !text.contains("验收中") && !text.contains("分拣完成后"),
+           ["请取件", "请凭", "待取件", "已入柜"].contains(where: text.contains),
+           text.range(of: #"已(?:送达|到达|放入|存入)[^，。]{0,28}(?:驿站|快递柜|自提点|代收点|取件点|村服务站)"#, options: .regularExpression) != nil {
+            return nil
+        }
+        if outbound && !text.contains("分拣完成后") && !text.contains("验收中") { return .dispatch }
+        return .moving
+    }
+
+    var shippingStage: ShippingStage {
+        let text = currentTrackingText
+        if let stage = Self.intermediateStage(text) { return stage }
+        if ["已揽收", "已揽件", "已收寄", "揽收成功"].contains(where: text.contains) { return .collected }
+        if ["待发货", "等待发货", "正在打包", "仓库处理", "正在备货", "待出库"].contains(where: text.contains) {
+            return .preparing
+        }
+        return .moving
+    }
+
+    var inTransfer: Bool {
+        Self.intermediateStage(TrackMerge.latest(trackNodes)?.text ?? trackLatest ?? "") != nil
+    }
+
+    mutating func clearPickup() {
+        arrivedAt = nil
+        code = ""
+        codes = []
+        if trackSummaryStatus == .pending || trackSummaryStatus == .signed { trackSummaryStatus = nil }
+        if let refs = pddStations {
+            for key in refs.keys { pddStations?[key]?.hasPickupCode = false }
+        }
+    }
+
     static func isStationArrival(_ text: String) -> Bool {
+        if intermediateStage(text) != nil { return false }
         if confirmsStationSignature(text) { return false }
-        let station = ["驿站", "代收点", "快递柜", "自提点", "自提柜", "取件点"]
+        let station = ["驿站", "代收点", "快递柜", "自提点", "自提柜", "取件点", "村服务站", "村级服务站"]
         let handoff = ["已派送至", "派送成功", "已签收", "代签收", "代为签收", "驿站签收", "快递柜签收", "已送达", "已到达", "已放入", "已存放", "已入库", "已暂存", "已代收", "待取件", "请取件", "送达代收点"]
         return !isReturn(text) && !confirmsRecipientPickup(text) && !confirmsPersonalSignature(text) &&
             !["正在派送", "派送途中", "即将送达", "将送达", "预计送达", "预计到达", "即将到达", "尚未到达", "尚未入库"].contains(where: text.contains) &&
@@ -495,6 +592,13 @@ struct Parcel: Codable, Identifiable, Hashable {
     }
     static func trackingStatus(_ text: String, reported: TrackingStatus? = nil,
                                summary: TrackingStatus? = nil) -> TrackingStatus? {
+        if intermediateStage(text) != nil {
+            // Explicit terminal events still win over a route description.
+            for case let terminal? in [reported, summary] {
+                if terminal != .pending && terminal != .signed { return terminal }
+            }
+            return nil
+        }
         let status: TrackingStatus?
         switch summary {
         case .signed: status = reported ?? summary
@@ -532,11 +636,15 @@ struct Parcel: Codable, Identifiable, Hashable {
         case .exception: return .exception
         case nil: break
         }
+        if inTransfer { return .transit }
         if arrivedAt != nil { return .pending }
-        if ([code] + codes).contains(where: {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
-        }) { return .pending }
+        // A standalone SMS or manual record may consist solely of a code.
+        if (mailNo ?? "").isEmpty || (source == nil && srcApp == nil && trackNodes.isEmpty && trackLatest == nil) {
+            if ([code] + codes).contains(where: {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                $0.caseInsensitiveCompare(mailNo ?? "") != .orderedSame
+            }) { return .pending }
+        }
         // Older snapshots could contain a waybill with no evidence of movement.
         // Keep it available for a later refresh without inflating transit totals.
         if (source ?? srcApp?.id) == "cainiao", trackNodes.isEmpty,
@@ -563,7 +671,7 @@ struct Parcel: Codable, Identifiable, Hashable {
         case .exception: return "物流异常"
         case .signed: return currentTrackingStatus == .delivered ? "已送达" : "已签收"
         case .pending: return "待取件"
-        case .transit: return "运输中"
+        case .transit: return shippingStage.rawValue
         }
     }
     var isPending: Bool { lifecycle == .pending }
@@ -629,7 +737,7 @@ struct Parcel: Codable, Identifiable, Hashable {
     }
     var shippingDuration: TimeInterval? { isOtherStatus ? nil : routeTiming.shipping }
     var stationText: String { !courierStationName.isEmpty ? courierStationName : (!address.isEmpty ? address : "其他驿站") }
-    var displayCode: String { code == mailNo ? "" : code }
+    var displayCode: String { !code.isEmpty && code != mailNo && isPending ? code : "" }
 }
 enum ParcelStatistics {
     struct Report: Sendable {
