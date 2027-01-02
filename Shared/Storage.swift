@@ -20,6 +20,13 @@ import WidgetKit
     // Tombstones prevent a removed delivery from being silently recreated by
     // the next automatic platform refresh.
     private static let ignoredKey = "native.deleted.shipments.v1"
+    // Only the host app owns scheduled pickup notifications.
+    private static func cancelPickupReminder(_ id: String) {
+        #if !PARCEL_WIDGET
+        ParcelNotifications.cancel(id)
+        #endif
+    }
+
     private static func normalized(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "")
@@ -191,7 +198,7 @@ import WidgetKit
             parcel.clearPickup()
             if parcel != snapshot.parcels[index] {
                 snapshot.parcels[index] = parcel
-                ParcelNotifications.cancel(parcel.uuid)
+                Self.cancelPickupReminder(parcel.uuid)
                 corrected = true
             }
         }
@@ -304,7 +311,7 @@ import WidgetKit
         var indices = Dictionary(next.parcels.enumerated().map { ($0.element.uuid, $0.offset) }, uniquingKeysWith: { first, _ in first })
         var inserted: [Parcel] = []
         for parcel in parcels {
-            if parcel.inTransfer { ParcelNotifications.cancel(parcel.uuid) }
+            if parcel.inTransfer { Self.cancelPickupReminder(parcel.uuid) }
             if let index = indices[parcel.uuid] {
                 if index < next.parcels.count { next.parcels[index] = parcel }
                 else { inserted[index - next.parcels.count] = parcel }
@@ -318,7 +325,7 @@ import WidgetKit
         persist()
     }
     func upsert(_ parcel: Parcel, persistNow: Bool = true) {
-        if parcel.inTransfer { ParcelNotifications.cancel(parcel.uuid) }
+        if parcel.inTransfer { Self.cancelPickupReminder(parcel.uuid) }
         if let i = snapshot.parcels.firstIndex(where: { $0.uuid == parcel.uuid }) {
             snapshot.parcels[i] = parcel
         } else {
